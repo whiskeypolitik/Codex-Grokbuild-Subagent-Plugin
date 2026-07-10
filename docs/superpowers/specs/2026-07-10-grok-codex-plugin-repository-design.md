@@ -55,6 +55,43 @@ visibility from two unrelated repository roots. For later source updates, use
 the plugin-creator cachebuster helper, reinstall from the same marketplace,
 and use a new task so the updated MCP server is loaded.
 
+## Codex MCP approval configuration
+
+The plugin's `.mcp.json` uses the current Codex MCP server configuration shape;
+approval is declared in the server object, not in `plugin.json` or in an
+invented plugin field:
+
+```json
+{
+  "mcpServers": {
+    "grokbuild-subagent": {
+      "command": "/opt/homebrew/bin/python3",
+      "args": ["-m", "bridge.server"],
+      "cwd": "/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent",
+      "enabled_tools": ["grok_review", "grok_task"],
+      "default_tools_approval_mode": "prompt",
+      "tools": {
+        "grok_review": {"approval_mode": "approve"},
+        "grok_task": {"approval_mode": "prompt"}
+      },
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 300
+    }
+  }
+}
+```
+
+The installed `/Applications/ChatGPT.app/Contents/Resources/codex` reports
+`codex-cli 0.144.0-alpha.4`. A read-only `codex -c` schema probe accepts the
+shape above and `mcp get --json` reports the two enabled tools and the `30` and
+`300` second timeouts. An invalid approval value is rejected and names the
+supported enum `auto | prompt | writes | approve`. `mcp get --json` does not
+echo approval modes, so the offline metadata test must inspect the exact
+`.mcp.json` shape and live acceptance evidence must count approval requests:
+zero for `grok_review`, exactly one for `grok_task`, with the task child
+starting only after that approval. The bridge, not Codex metadata, adds
+`--always-approve` to the task-mode Grok argv after the approved MCP call.
+
 ## Corrected runtime policy
 
 This is a trusted personal tool. The coordinator chooses `grok_review` for
@@ -121,6 +158,27 @@ CONCERNS:
 Validate the five required headers, output bounds, and basic consistency; do
 not build a large grammar or provenance framework.
 
+Use these named bounds and failure codes rather than an open-ended contract:
+
+- `MAX_ROOT_BYTES = 4096`, `MAX_PROMPT_BYTES = 65536`,
+  `MAX_STDOUT_BYTES = 262144`, `MAX_STDERR_BYTES = 262144`,
+  `MAX_REPORT_BYTES = 65536`, and `MAX_REPORT_FIELD_CHARS = 8192`.
+- The complete typed failure set is `INVALID_INPUT`, `INVALID_ROOT`,
+  `INVALID_WORKTREE`, `ARTIFACT_ERROR`, `GROK_EXEC_ERROR`, `GROK_TIMEOUT`,
+  `GROK_CANCELLED`, `GROK_SANDBOX_ERROR`, `GROK_EXIT_ERROR`, and
+  `GROK_REPORT_ERROR`. Input/root/worktree failures happen before a child;
+  artifact failures cover private run creation or permissions;
+  `GROK_EXEC_ERROR` covers binary/version/spawn failure; timeout and
+  cancellation cover elapsed-time and client-disconnect termination;
+  `GROK_SANDBOX_ERROR` covers the known fail-open warning; exit error covers a
+  non-zero child status; and report error covers invalid, malformed, or
+  over-bound output. No other bridge failure codes are exposed.
+- A successful child report (`DONE`, `DONE_WITH_CONCERNS`, or `BLOCKED`) has
+  `outcome: "ok"`, `code: null`, a parsed report, and safe artifact paths. A
+  failure has `outcome: "error"`, one of the codes above, and no report;
+  pre-run failures have `artifacts: null`, while post-run failures may expose
+  only safe artifact paths. These combinations are enforced by tests.
+
 ## Scope and verification
 
 The public MCP surface contains exactly `grok_review` and `grok_task`. Tests
@@ -135,9 +193,14 @@ the real binary.
 
 After those checks pass, live acceptance uses the actual installed plugin: a
 disposable `grok_review` repository and a disposable clean linked-worktree
-`grok_task` repository. The task smoke must demonstrate inspection, editing,
-shell use, a real test or verification command, the five-header report, and
-the single Codex approval. No separate approval-probe plugin is created.
+`grok_task` repository. The review smoke must observe zero Codex approval
+requests. The task smoke must demonstrate inspection, editing, shell use, a
+real test or verification command, the five-header report, exactly one Codex
+approval before the child starts, and `--always-approve` in the task argv. No
+separate approval-probe plugin is created. Cancellation, disconnect, process
+reaping, output-limit, and fail-open-warning behavior remain deterministic
+fake-child offline/MCP tests; live acceptance does not manufacture fault
+triggers or sentinel infrastructure.
 
 ## Git boundaries and success criteria
 

@@ -15,6 +15,7 @@
 - Marketplace: `/Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json`, name `personal`, source `./plugins/grokbuild-subagent`.
 - Production bridge uses `/opt/homebrew/bin/python3` and only the Python standard library. An ignored `/Users/andrewgordon/Projects/grok-codex-plugin/.venv` may hold validator development dependencies.
 - The plugin manifest declares one MCP companion and no skills, hooks, or apps. The MCP server exposes exactly `grok_review` and `grok_task`.
+- `.mcp.json` uses the current Codex server fields `enabled_tools`, `default_tools_approval_mode`, `tools.<tool>.approval_mode`, `startup_timeout_sec`, and `tool_timeout_sec`: the enabled list is exactly `['grok_review', 'grok_task']`, the default is `prompt`, `grok_review` is `approve`, `grok_task` is `prompt`, startup timeout is `30`, and tool timeout is `300`. `approve` means no Codex approval for that MCP call; `prompt` means one approval request for that MCP call. These fields are server configuration, not invented `plugin.json` metadata.
 - `grok_review` uses the normal complete Grok tool surface with `--sandbox read-only`. `grok_task` uses the normal complete tool surface with `--sandbox workspace`; `--always-approve` is passed only after the single Codex approval for that tool call.
 - Do not pass `--tools`, `--disallowed-tools`, or `--deny`; do not disable web, MCP, memory, or Grok subagents; do not impose `--max-turns` or any internal-turn cap. The old allow/deny matrix, disabled capabilities, review Edit/Write bans, Bash denial, and four-turn limit are superseded and must not appear as runtime requirements, tests, prompts, or acceptance claims.
 - Fixed executable: `/Users/andrewgordon/.grok/bin/grok`. Verify existence, executability, and a non-empty version response; record the observed version in private provenance and accept compatible future versions rather than enforcing an old exact pin.
@@ -25,6 +26,25 @@
 - Do not add ACP translation, custom sandboxing, fake HOME/GROK_HOME, approval-probe plugins, sentinel/event-correlation infrastructure, generalized policy engines, persistent bridge-managed sessions, automatic worktree management, hooks/apps, external services, publication infrastructure, or cross-platform abstraction.
 - Never modify `/Users/andrewgordon/Documents/Local AI TPS Optimization` or create implementation files under `/Users/andrewgordon/plugins/grokbuild-subagent`.
 - Unless a command gives another cwd, run plugin tests and scripts from `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent`.
+
+## Execution controls
+
+- Use a fresh Luna Max worker for every bounded planning, implementation,
+  test, setup, documentation, or remediation task. Use a fresh Terra Ultra
+  worker for every review and final verification. Never run simultaneous
+  writers in the shared repository.
+- Every Luna worker must use TDD (failing test, observed failure, minimal
+  implementation, focused pass, broader relevant pass), make one local commit,
+  and report exactly `STATUS`, `FILES_CHANGED`, `TESTS_RUN`, `RESULT`,
+  `CONCERNS`, and `COMMIT`.
+- Terra reviews the real diff and fresh test output. A Critical or Important
+  finding requires a fresh Luna Max remediation worker with the exact finding
+  and current line reference, then a fresh Terra Ultra review. The coordinator
+  dispatches the next writer only after Terra returns READY with zero Critical
+  or Important findings and the repository is clean.
+- The Phase 1 design/plan correction follows the same gates: only design and
+  plan files may change, and the correction worker commits locally before the
+  Terra plan review.
 
 ## Task 1: Create plugin metadata, marketplace entry, and repository rules
 
@@ -38,9 +58,9 @@
 - Create: `/Users/andrewgordon/Projects/grok-codex-plugin/AGENTS.md`
 - Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/.gitignore`
 
-**Interfaces:** The manifest name, marketplace entry name, MCP server name, and namespace are `grokbuild-subagent`. `.mcp.json` launches `/opt/homebrew/bin/python3 -m bridge.server` with cwd `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent` and declares only the two public tools. Use the plugin-creator-supported approval declaration so review is non-approving and task prompts for one approval; do not invent unsupported manifest fields. The resulting server entry must expose the equivalent of `enabled_tools: ["grok_review", "grok_task"]`, a prompting default, review approval `approve`, and task approval `prompt`, plus explicit startup/tool timeouts supported by the installed Codex schema.
+**Interfaces:** The manifest name, marketplace entry name, MCP server name, and namespace are `grokbuild-subagent`. `.mcp.json` launches `/opt/homebrew/bin/python3 -m bridge.server` with cwd `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent` and declares only the two public tools. Its server object must contain exactly the current Codex MCP fields `enabled_tools: ["grok_review", "grok_task"]`, `default_tools_approval_mode: "prompt"`, `tools.grok_review.approval_mode: "approve"`, `tools.grok_task.approval_mode: "prompt"`, `startup_timeout_sec: 30`, and `tool_timeout_sec: 300`, alongside the transport fields. Do not invent approval fields in `plugin.json`; the installed Codex schema accepts these server keys. The `approve` review setting yields zero Codex approval requests; the `prompt` task setting yields exactly one MCP approval request, after which the bridge adds `--always-approve` to the Grok task argv.
 
-- [ ] **Step 1: Write the failing metadata test.** Load both JSON files and assert the exact names, relative marketplace source, top-level marketplace `name: "personal"`, plugin policy values `AVAILABLE`/`ON_INSTALL` and category, manifest `mcpServers: "./.mcp.json"`, required interface metadata/default prompt, production interpreter/cwd, and exactly two enabled tool names. Assert no skills/hooks/apps declaration and no source-level restriction flags or turn cap.
+- [ ] **Step 1: Write the failing metadata test.** Load the marketplace, `plugin.json`, and `.mcp.json`; assert the exact names, relative marketplace source, top-level marketplace `name: "personal"`, plugin policy values `AVAILABLE`/`ON_INSTALL` and category, manifest `mcpServers: "./.mcp.json"`, required interface metadata/default prompt, production interpreter/cwd, exactly two enabled tool names, default approval `prompt`, per-tool approvals `approve`/`prompt`, and timeouts `30`/`300`. Assert no skills/hooks/apps declaration and no source-level restriction flags or turn cap.
 - [ ] **Step 2: Run the focused test and observe the expected failure.**
 
   Run from `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent`:
@@ -50,15 +70,16 @@
   ```
 
   Expected: FAIL because the plugin metadata files do not yet exist.
-- [ ] **Step 3: Scaffold and fill the minimal metadata.** From `/Users/andrewgordon/.codex/skills/.system/plugin-creator`, run `/opt/homebrew/bin/python3 scripts/create_basic_plugin.py grokbuild-subagent --path /Users/andrewgordon/Projects/grok-codex-plugin/plugins --marketplace-path /Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json --with-mcp --with-marketplace`. Set valid semver, real author/description/interface values, `mcpServers`, the two tool names, and the supported per-tool approval settings. Add only plugin-relevant root rules and ignore `.venv`, Python caches, and private run artifacts. Create the development-only validator environment with `/opt/homebrew/bin/python3 -m venv /Users/andrewgordon/Projects/grok-codex-plugin/.venv` and install its validator dependency with `/Users/andrewgordon/Projects/grok-codex-plugin/.venv/bin/python3 -m pip install PyYAML`; do not import that dependency from production bridge code.
+- [ ] **Step 3: Scaffold and fill the minimal metadata.** From `/Users/andrewgordon/.codex/skills/.system/plugin-creator`, run `/opt/homebrew/bin/python3 scripts/create_basic_plugin.py grokbuild-subagent --path /Users/andrewgordon/Projects/grok-codex-plugin/plugins --marketplace-path /Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json --with-mcp --with-marketplace`. Set valid semver, real author/description/interface values, `mcpServers`, the two tool names, the exact server approval fields and timeouts above, and no unsupported manifest fields. Add only plugin-relevant root rules and ignore `.venv`, Python caches, and private run artifacts. Create the development-only validator environment with `/opt/homebrew/bin/python3 -m venv /Users/andrewgordon/Projects/grok-codex-plugin/.venv` and install its validator dependency with `/Users/andrewgordon/Projects/grok-codex-plugin/.venv/bin/python3 -m pip install PyYAML`; do not import that dependency from production bridge code.
 - [ ] **Step 4: Run focused tests and validator.**
 
   ```text
   /opt/homebrew/bin/python3 -m unittest -v tests.test_plugin_metadata
   /Users/andrewgordon/Projects/grok-codex-plugin/.venv/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
+  /Applications/ChatGPT.app/Contents/Resources/codex -c 'mcp_servers.grokbuild_subagent.command="/opt/homebrew/bin/python3"' -c 'mcp_servers.grokbuild_subagent.args=["-m","bridge.server"]' -c 'mcp_servers.grokbuild_subagent.cwd="/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent"' -c 'mcp_servers.grokbuild_subagent.enabled_tools=["grok_review","grok_task"]' -c 'mcp_servers.grokbuild_subagent.default_tools_approval_mode="prompt"' -c 'mcp_servers.grokbuild_subagent.tools.grok_review.approval_mode="approve"' -c 'mcp_servers.grokbuild_subagent.tools.grok_task.approval_mode="prompt"' -c 'mcp_servers.grokbuild_subagent.startup_timeout_sec=30' -c 'mcp_servers.grokbuild_subagent.tool_timeout_sec=300' mcp get grokbuild_subagent --json
   ```
 
-  Expected: focused tests and validator exit 0; production files remain dependency-free.
+  Expected: focused tests, validator, and the read-only schema probe exit 0; probe JSON reports the two enabled tools and `30.0`/`300.0` second timeouts; production files remain dependency-free. A separate probe with `approval_mode="bogus"` must fail and list `auto`, `prompt`, `writes`, and `approve`.
 - [ ] **Step 5: Commit and report.** Commit only these metadata/rules files with a task-sized message and report the commit hash, exact files, tests, and clean status.
 
 ## Task 2: Implement contracts, prompt construction, and report parsing
@@ -68,11 +89,11 @@
 - Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/contracts.py`
 - Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_contracts.py`
 
-**Interfaces:** Define `ToolInput`, `Report`, `BridgeFailure`, `parse_tool_input(value)`, `result_payload(outcome, code, report, artifacts)`, `build_prompt(mode, user_prompt)`, and `parse_report(raw: bytes)`. The input object is exactly `{root: string, prompt: string}` with non-empty bounded strings, no extra keys, absolute canonical root requirement deferred to the runner, and no actual NUL bytes. The result object always has `outcome`, `code`, `report`, and `artifacts`; pre-run failures use null report/artifacts, post-run failures disclose only safe artifact paths.
+**Interfaces:** Define `ToolInput`, `Report`, `BridgeFailure`, `parse_tool_input(value)`, `result_payload(outcome, code, report, artifacts)`, `build_prompt(mode, user_prompt)`, and `parse_report(raw: bytes)`. Use `MAX_ROOT_BYTES = 4096`, `MAX_PROMPT_BYTES = 65536`, `MAX_STDOUT_BYTES = 262144`, `MAX_STDERR_BYTES = 262144`, `MAX_REPORT_BYTES = 65536`, and `MAX_REPORT_FIELD_CHARS = 8192`. The input object is exactly `{root: string, prompt: string}` with non-empty UTF-8-bounded strings, no extra keys, absolute canonical root requirement deferred to the runner, and no actual NUL bytes. The complete failure code set is `INVALID_INPUT`, `INVALID_ROOT`, `INVALID_WORKTREE`, `ARTIFACT_ERROR`, `GROK_EXEC_ERROR`, `GROK_TIMEOUT`, `GROK_CANCELLED`, `GROK_SANDBOX_ERROR`, `GROK_EXIT_ERROR`, and `GROK_REPORT_ERROR`. The result object always has `outcome`, `code`, `report`, and `artifacts`: a valid report is `outcome: "ok"`, `code: null`, parsed report plus safe artifact paths; a failure is `outcome: "error"`, one listed code, and no report; pre-run failures have null artifacts, while post-run failures disclose only safe artifact paths.
 
-- [ ] **Step 1: Write failing contract tests.** Cover missing/extra keys, wrong types, empty/over-limit values, actual NUL bytes, invalid mode, and contradictory result combinations. Assert the ten typed error codes and null-artifact invariants.
+- [ ] **Step 1: Write failing contract tests.** Cover missing/extra keys, wrong types, empty/over-limit values at the named byte bounds, actual NUL bytes, invalid mode, every listed failure mapping, and contradictory result combinations. Assert the exact ten-code taxonomy, valid-report invariants, pre-run null-artifact invariant, and post-run safe-path-only invariant.
 - [ ] **Step 2: Run `tests.test_contracts` and observe the expected missing-module/API failure.**
-- [ ] **Step 3: Write failing report tests.** Cover all three valid statuses, exact five-header order, empty fields, duplicate/reordered/header-like lines, leading/trailing narrative, BOM, CRLF, missing final LF, invalid UTF-8, NUL, oversized output, and cancellation markers. Assert malformed output is `GROK_REPORT_ERROR` and cancellation maps to `GROK_CANCELLED`.
+- [ ] **Step 3: Write failing report tests.** Cover all three valid statuses, exact five-header order, empty fields, duplicate/reordered/header-like lines, leading/trailing narrative, BOM, CRLF, missing final LF, invalid UTF-8, NUL, a report over `MAX_REPORT_BYTES` or a field over `MAX_REPORT_FIELD_CHARS`, and cancellation markers. Assert malformed or over-bound output is `GROK_REPORT_ERROR` and cancellation markers map to `GROK_CANCELLED`.
 - [ ] **Step 4: Implement the smallest dataclasses, JSON-safe payload builder, prompt-file text, and bounded five-header parser.** Do not parse stderr or return raw output.
 - [ ] **Step 5: Run the focused suite and broader existing tests.**
 
@@ -91,12 +112,12 @@
 - Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/fixtures/fake_grok.py`
 - Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_runner.py`
 
-**Interfaces:** Implement `validate_review_root(raw_root) -> Path`, `validate_linked_worktree(raw_root) -> Path`, `grok_argv(mode, prompt_path, root) -> list[str]`, `create_run()`, and `execute(mode, tool_input, cancellation) -> dict[str, object]`. Use `GROK_BIN`, `DEFAULT_WALL_TIMEOUT_SEC = 300`, bounded stream constants, and a cancellation token that can register/clear the child process group.
+**Interfaces:** Implement `validate_review_root(raw_root) -> Path`, `validate_linked_worktree(raw_root) -> Path`, `grok_argv(mode, prompt_path, root) -> list[str]`, `create_run()`, and `execute(mode, tool_input, cancellation) -> dict[str, object]`. Use `GROK_BIN`, `DEFAULT_WALL_TIMEOUT_SEC = 300`, `MAX_STDOUT_BYTES = 262144`, `MAX_STDERR_BYTES = 262144`, and a cancellation token that can register/clear the child process group. Map missing/non-executable/version/spawn failures to `GROK_EXEC_ERROR`, elapsed timeout to `GROK_TIMEOUT`, cancellation or client disconnect to `GROK_CANCELLED`, fail-open warning to `GROK_SANDBOX_ERROR`, non-zero exit to `GROK_EXIT_ERROR`, and invalid or over-bound report output to `GROK_REPORT_ERROR`.
 
 - [ ] **Step 1: Write failing temporary-fixture tests.** Under `/private/tmp/grokbuild-subagent-tests/`, create only disposable Git fixtures needed for canonical review roots, missing/non-directory roots, primary checkout rejection, bare repository rejection, subdirectory rejection, malformed `.git` control file rejection, dirty linked-worktree rejection, and one clean detached linked-worktree acceptance. Assert `INVALID_ROOT`/`INVALID_WORKTREE` exactly and do not touch either source repository.
 - [ ] **Step 2: Run the root tests and observe the expected failure.**
 - [ ] **Step 3: Write failing artifact/argv tests.** Assert private run root checks, `0700` run directories, `0600` files, safe path disclosure, prompt-file creation, no raw stdout/stderr/secrets in results, review `--sandbox read-only`, task `--sandbox workspace --always-approve`, and the complete argv contains none of the superseded restriction flags or any turn-cap flag.
-- [ ] **Step 4: Write failing fake-child lifecycle tests.** Cover non-executable/missing binary, non-empty version probe and future-compatible version, valid report, malformed/bounded stdout, non-zero exit, timeout, cancellation, client disconnect, process-group termination/reaping, and the exact fail-open warning rejection. The fake child must never be the real Grok binary.
+- [ ] **Step 4: Write failing fake-child lifecycle tests.** Cover non-executable/missing binary, non-empty version probe and future-compatible version, valid report, malformed stdout, stdout over `MAX_STDOUT_BYTES`, stderr over `MAX_STDERR_BYTES`, non-zero exit, timeout, cancellation, client disconnect, process-group termination/reaping, and the exact fail-open warning rejection. The fake child must never be the real Grok binary; each assertion must use the exact failure code mapping above.
 - [ ] **Step 5: Implement minimal runner behavior.** Validate roots, verify the fixed binary/version, create private artifacts, write the prompt file, launch with `shell=False` and the selected built-in sandbox, cap streams, detect the warning, terminate/reap on every cancellation/timeout/disconnect path, parse only bounded stdout, and map typed failures. Repeat the task worktree validation immediately before launch.
 - [ ] **Step 6: Run focused and broader runner tests.**
 
@@ -141,9 +162,9 @@
 - Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/fixtures/codex-mcp-get.json`
 - Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_docs.py`
 
-- [ ] **Step 1: Write failing documentation/policy tests.** Assert the README documents trusted personal scope, complete Grok access, built-in sandbox names, one task approval, fixed executable/version provenance, timeout/cancellation/reaping, private artifacts, fail-open warning rejection, secret-safe results, exact two tools, offline fake-child tests, install from the repository marketplace, cachebuster/reinstall/new-task flow, two-root visibility, live smoke order, and explicit v1 exclusions. Assert the fixture and checker cover only fields actually emitted by `codex mcp get --json` and do not infer approval from transport metadata.
+- [ ] **Step 1: Write failing documentation/policy tests.** Assert the README documents trusted personal scope, complete Grok access, built-in sandbox names, the exact `.mcp.json` approval fields and `30`/`300` second timeouts, zero review approvals, exactly one task approval before `--always-approve`, fixed executable/version provenance, timeout/cancellation/reaping, private artifacts, fail-open warning rejection, secret-safe results, exact two tools, offline fake-child tests, install from the repository marketplace, cachebuster/reinstall/new-task flow, two-root visibility, live smoke order, and explicit v1 exclusions. Assert the fixture and checker cover only fields actually emitted by `codex mcp get --json`; the checker must not claim that `mcp get --json` exposes approval modes, and approval correctness must come from exact `.mcp.json` inspection plus live prompt/event counts.
 - [ ] **Step 2: Run the focused docs test and observe the expected failure.**
-- [ ] **Step 3: Implement the policy checker and README.** The checker accepts one JSON path, validates command/cwd/tool names/timeout/observable disabled-tools state, and rejects missing or contradictory fields. README commands use the exact repository paths and `/Users/andrewgordon/Projects/grok-codex-plugin/.venv/bin/python3` only for the validator. Document that normal Grok session files may remain under Grok's own state; the bridge does not manage persistent sessions.
+- [ ] **Step 3: Implement the policy checker and README.** The checker accepts one JSON path, validates command/cwd/tool names/timeouts/observable disabled-tools state, and rejects missing or contradictory fields. Add a separate static `.mcp.json` assertion for `default_tools_approval_mode` and the two per-tool `approval_mode` values; do not infer approval from transport metadata. README commands use the exact repository paths and `/Users/andrewgordon/Projects/grok-codex-plugin/.venv/bin/python3` only for the validator. Document that normal Grok session files may remain under Grok's own state; the bridge does not manage persistent sessions.
 - [ ] **Step 4: Run docs, full offline, smoke, and validator checks.**
 
   ```text
@@ -171,18 +192,23 @@
 
   Start fresh tasks after installation; do not reuse a task that predates the install or cachebuster.
 - [ ] **Step 3: Verify visibility from two unrelated repository roots.** From two disposable repositories, run the Codex plugin listing/MCP inspection commands and record that `grokbuild-subagent` is visible from both. Keep repository setup limited to disposable local fixtures.
-- [ ] **Step 4: Run the real review smoke.** In a disposable repository, call `grok_review` with a prompt that asks Grok to inspect a known file and return the five-header report. Require built-in `read-only`, no write approval, a successful parsed report, safe artifact paths, and no repository mutation.
-- [ ] **Step 5: Run the real task smoke after one Codex approval.** In a clean disposable linked worktree, call `grok_task` with a prompt that requires Grok to inspect a file, edit one file, invoke shell, run a real test or verification command, and return the five-header report. Require one Codex approval, built-in `workspace`, `--always-approve` only after that approval, a changed worktree, an unchanged primary checkout, and an independently verified test/command result. Record the exact shell/test command Grok reports.
-- [ ] **Step 6: Exercise cancellation/disconnect live boundaries only through the actual plugin smoke.** Confirm typed timeout/cancellation behavior, child termination/reaping, fail-open warning rejection, and private artifacts; do not add a second plugin or sentinel/event framework.
+- [ ] **Step 4: Run the real review smoke.** In a disposable repository, call `grok_review` with a prompt that asks Grok to inspect a known file and return the five-header report. Require built-in `read-only`, zero Codex MCP approval requests, a successful parsed report, safe artifact paths, and no repository mutation. Record the observed approval count and the private provenance showing the review child launch.
+- [ ] **Step 5: Run the real task smoke after one Codex approval.** In a clean disposable linked worktree, call `grok_task` with a prompt that requires Grok to inspect a file, edit one file, invoke shell, run a real test or verification command, and return the five-header report. Require exactly one Codex MCP approval request, then the task child launch with built-in `workspace` and `--always-approve`, no second approval request, a changed worktree, an unchanged primary checkout, and an independently verified test/command result. Record the approval event count/order, private provenance or equivalent safe argv evidence, and the exact shell/test command Grok reports.
+- [ ] **Step 6: Keep fault and lifecycle evidence offline.** Do not manufacture live cancellation, disconnect, timeout, process-reaping, or fail-open-warning triggers. The fake-child runner tests and injected MCP smoke already provide deterministic evidence for those paths; live acceptance is limited to the two normal smokes above and does not add a second plugin, sentinel, or event-correlation framework.
 - [ ] **Step 7: Run a fresh Terra Ultra review of the complete repository and evidence.** Terra must inspect all commits, offline tests, MCP smoke, validator, marketplace/install state, both live smokes, final Git status, and remote absence, and return READY only with zero Critical or Important findings. If Terra reports findings, dispatch a fresh Luna Max remediation worker with exact findings, require a local commit, rerun the affected tests, and obtain a fresh Terra Ultra review before proceeding.
 - [ ] **Step 8: Final clean-state check.** Confirm the dedicated repository is clean on `main`, no remote exists, no changes occurred in `/Users/andrewgordon/Documents/Local AI TPS Optimization`, and all required evidence paths/results are recorded for the final handoff.
 
 ## Coordinator review gates
 
-After every implementation task, the coordinator waits for the worker's
-commit/report, dispatches a fresh Terra Ultra review of the real diff and fresh
-test output, and does not dispatch the next writer until Terra returns READY
-with zero Critical or Important findings and the repository is clean. Findings
-require a fresh Luna Max remediation worker followed by a fresh Terra Ultra review. The
-final completion claim requires all offline/live gates, a final Terra READY,
-clean Git status, no remote, and untouched historical repository state.
+For every bounded planning, implementation, test, setup, documentation, or
+remediation task, the coordinator dispatches a fresh Luna Max worker and waits
+for the exact report fields `STATUS`, `FILES_CHANGED`, `TESTS_RUN`, `RESULT`,
+`CONCERNS`, and `COMMIT`. The worker must make a local commit. The coordinator
+never runs simultaneous writers. After each writer, a fresh Terra Ultra worker
+reviews the real diff and fresh test output. Terra must return READY with zero
+Critical or Important findings and the repository must be clean before the next
+writer starts. Any Critical or Important finding is remediated by a fresh Luna
+Max worker with the exact finding and current line reference, followed by a
+fresh Terra Ultra review; repeat until READY. The final completion claim
+requires all offline/live gates, a final Terra Ultra READY, clean Git status, no
+remote, and untouched historical repository state.
