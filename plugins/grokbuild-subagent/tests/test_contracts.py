@@ -201,6 +201,20 @@ class ContractsTestCase(unittest.TestCase):
                 "INVALID_INPUT",
             )
 
+    def test_result_payload_rejects_forged_report_field_with_nul(self) -> None:
+        report = self.report(concerns="contains\x00nul")
+        self.assert_typed_failure_without_unexpected_error(
+            lambda: self.contracts.result_payload("ok", None, report, self.valid_artifacts()),
+            "INVALID_INPUT",
+        )
+
+    def test_result_payload_rejects_forged_report_field_over_max_chars(self) -> None:
+        report = self.report(result="x" * (self.contracts.MAX_REPORT_FIELD_CHARS + 1))
+        self.assert_typed_failure_without_unexpected_error(
+            lambda: self.contracts.result_payload("ok", None, report, self.valid_artifacts()),
+            "INVALID_INPUT",
+        )
+
     def test_result_payload_rejects_unhashable_error_codes_as_typed_input_failures(self) -> None:
         self.assert_typed_failure_without_unexpected_error(
             lambda: self.contracts.result_payload("error", [], None, None),
