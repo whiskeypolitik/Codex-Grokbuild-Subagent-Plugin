@@ -33,6 +33,16 @@ class ContractsTestCase(unittest.TestCase):
             callback()
         self.assertEqual(raised.exception.code, code)
 
+    def assert_typed_failure_without_unexpected_error(self, callback: Any, code: str) -> None:
+        try:
+            callback()
+        except self.contracts.BridgeFailure as raised:
+            self.assertEqual(raised.code, code)
+        except Exception as raised:  # pragma: no cover - turns leaked exceptions into RED failures
+            self.fail(f"expected BridgeFailure({code}), got {type(raised).__name__}: {raised}")
+        else:
+            self.fail(f"expected BridgeFailure({code})")
+
     def report(self, status: str = "DONE", **overrides: str) -> Any:
         values = {
             "status": status,
@@ -168,6 +178,35 @@ class ContractsTestCase(unittest.TestCase):
         for args in invalid_cases:
             self.assert_failure(lambda args=args: self.contracts.result_payload(*args), "INVALID_INPUT")
 
+    def test_result_payload_rejects_artifacts_for_pre_run_failures(self) -> None:
+        for code in ("INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"):
+            self.assert_failure(
+                lambda code=code: self.contracts.result_payload(
+                    "error", code, None, self.valid_artifacts()
+                ),
+                "INVALID_INPUT",
+            )
+
+    def test_result_payload_rejects_invalid_report_instances(self) -> None:
+        invalid_reports = (
+            self.report(status="NOT_A_STATUS"),
+            self.report(files_changed=object()),
+            self.report(tests_run=["not", "json-safe"]),
+        )
+        for report in invalid_reports:
+            self.assert_failure(
+                lambda report=report: self.contracts.result_payload(
+                    "ok", None, report, self.valid_artifacts()
+                ),
+                "INVALID_INPUT",
+            )
+
+    def test_result_payload_rejects_unhashable_error_codes_as_typed_input_failures(self) -> None:
+        self.assert_typed_failure_without_unexpected_error(
+            lambda: self.contracts.result_payload("error", [], None, None),
+            "INVALID_INPUT",
+        )
+
     def test_result_payload_rejects_unsafe_artifact_values(self) -> None:
         report = self.report()
         for artifacts in (
@@ -289,6 +328,18 @@ class PromptAndReportTests(ContractsTestCase):
         self.assertLess(len(raw), self.contracts.MAX_REPORT_BYTES)
         self.assert_failure(lambda: self.contracts.parse_report(raw), "GROK_REPORT_ERROR")
 
+        raw_space_field = (
+            "STATUS: DONE\n"
+            f"FILES_CHANGED:{' ' * (self.contracts.MAX_REPORT_FIELD_CHARS + 1)}\n"
+            "TESTS_RUN: tests\n"
+            "RESULT: ok\n"
+            "CONCERNS:\n"
+        ).encode("utf-8")
+        self.assertLess(len(raw_space_field), self.contracts.MAX_REPORT_BYTES)
+        self.assert_failure(
+            lambda: self.contracts.parse_report(raw_space_field), "GROK_REPORT_ERROR"
+        )
+
     def test_build_prompt_preserves_user_task_mode_instruction_and_header_order(self) -> None:
         user_prompt = "Inspect this repository and report the result."
         header_block = [
@@ -318,6 +369,9 @@ class PromptAndReportTests(ContractsTestCase):
     def test_build_prompt_rejects_invalid_mode_and_invalid_user_prompt(self) -> None:
         self.assert_failure(
             lambda: self.contracts.build_prompt("unknown", "task"), "INVALID_INPUT"
+        )
+        self.assert_typed_failure_without_unexpected_error(
+            lambda: self.contracts.build_prompt([], "task"), "INVALID_INPUT"
         )
         self.assert_failure(
             lambda: self.contracts.build_prompt("review", ""), "INVALID_INPUT"

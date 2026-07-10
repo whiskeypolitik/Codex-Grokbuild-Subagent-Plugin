@@ -38,6 +38,7 @@ REPORT_HEADERS = (
     "RESULT",
     "CONCERNS",
 )
+_PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"})
 
 _MODE_INSTRUCTIONS = {
     "review": "Execution mode: review. Use the built-in read-only sandbox. Do not modify the repository.",
@@ -53,7 +54,7 @@ class BridgeFailure(Exception):
     detail: str
 
     def __init__(self, code: str, message: str = "") -> None:
-        if code not in FAILURE_CODES:
+        if not isinstance(code, str) or code not in FAILURE_CODES:
             raise ValueError(f"unknown bridge failure code: {code}")
         self.code = code
         self.message = message
@@ -157,13 +158,15 @@ def result_payload(
         return {
             "outcome": "ok",
             "code": None,
-            "report": report.to_dict(),
+            "report": _validated_report_dict(report),
             "artifacts": _safe_artifacts(artifacts),
         }
 
     if outcome == "error":
-        if code not in FAILURE_CODES or report is not None:
+        if not isinstance(code, str) or code not in FAILURE_CODES or report is not None:
             raise _input_failure("failed results require one known code and no report")
+        if code in _PRE_RUN_FAILURE_CODES and artifacts is not None:
+            raise _input_failure("pre-run failures must not expose artifacts")
         safe_artifacts = None if artifacts is None else _safe_artifacts(artifacts)
         return {
             "outcome": "error",
@@ -178,7 +181,7 @@ def result_payload(
 def build_prompt(mode: str, user_prompt: str) -> str:
     """Construct the deterministic child prompt for review or task mode."""
 
-    if mode not in _MODE_INSTRUCTIONS:
+    if not isinstance(mode, str) or mode not in _MODE_INSTRUCTIONS:
         raise _input_failure("mode must be review or task")
     _validate_text(user_prompt, name="prompt", max_bytes=MAX_PROMPT_BYTES)
 
@@ -203,11 +206,33 @@ def _report_failure(message: str) -> BridgeFailure:
     return BridgeFailure("GROK_REPORT_ERROR", message)
 
 
+def _validated_report_dict(report: Report) -> dict[str, str]:
+    values: dict[str, Any] = {
+        "status": report.status,
+        "files_changed": report.files_changed,
+        "tests_run": report.tests_run,
+        "result": report.result,
+        "concerns": report.concerns,
+    }
+    if any(not isinstance(value, str) for value in values.values()):
+        raise _input_failure("report fields must be strings")
+    if values["status"] not in REPORT_STATUSES:
+        raise _input_failure("report status is invalid")
+    if any("\x00" in value for value in values.values()):
+        raise _input_failure("report fields must not contain NUL")
+    if any(len(value) > MAX_REPORT_FIELD_CHARS for value in values.values()):
+        raise _input_failure("report field exceeds its character bound")
+    return values
+
+
 def _header_value(line: str, header: str) -> str | None:
     prefix = f"{header}:"
     if not line.startswith(prefix):
         return None
-    return line[len(prefix) :].strip()
+    raw_value = line[len(prefix) :]
+    if len(raw_value) > MAX_REPORT_FIELD_CHARS:
+        raise _report_failure("report field exceeds its character bound")
+    return raw_value.strip()
 
 
 def parse_report(raw: bytes) -> Report:
