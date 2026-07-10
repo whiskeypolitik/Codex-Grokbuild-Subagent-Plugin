@@ -103,6 +103,43 @@ class RunnerRootTests(unittest.TestCase):
             runner.MCP_TOOL_TIMEOUT_SEC,
         )
 
+    def test_preflight_time_consumes_end_to_end_budget_before_child_launch(self) -> None:
+        runner = self.require_runner()
+
+        class Clock:
+            value = 0.0
+
+            def monotonic(self) -> float:
+                return self.value
+
+        clock = Clock()
+        run_calls: list[dict[str, Any]] = []
+
+        def slow_probe(*, deadline: float | None = None) -> str:
+            self.assertIsNotNone(deadline)
+            clock.value = 0.21
+            return "grok fake 9.9.9"
+
+        def unexpected_child(*args: Any, **kwargs: Any) -> Any:
+            run_calls.append({"args": args, "kwargs": kwargs})
+            return b"", b"", 0, None
+
+        with mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.30), mock.patch.object(
+            runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.20
+        ), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", 0.10), mock.patch.object(
+            runner.time, "monotonic", side_effect=clock.monotonic
+        ), mock.patch.object(runner, "_probe_version", side_effect=slow_probe), mock.patch.object(
+            runner, "_run_child", side_effect=unexpected_child
+        ):
+            result = runner.execute(
+                "review",
+                {"root": str(self.review_root), "prompt": "Inspect the fixture."},
+                None,
+            )
+
+        self.assert_error_code(result, "GROK_TIMEOUT")
+        self.assertEqual(run_calls, [])
+
     def test_grok_argv_is_exact_and_contains_no_superseded_flags(self) -> None:
         runner = self.require_runner()
         prompt_path = self.test_home / "prompt.txt"
@@ -188,9 +225,9 @@ class RunnerRootTests(unittest.TestCase):
         calls: list[str] = []
         original_validate = runner.validate_linked_worktree
 
-        def counting_validate(raw_root: str) -> Path:
+        def counting_validate(raw_root: str, **kwargs: Any) -> Path:
             calls.append(raw_root)
-            return original_validate(raw_root)
+            return original_validate(raw_root, **kwargs)
 
         with mock.patch.object(runner, "validate_linked_worktree", side_effect=counting_validate):
             result = self.execute_fake(root=self.linked, tool_mode="task")
@@ -226,8 +263,48 @@ class RunnerRootTests(unittest.TestCase):
         self.assert_error_code(self.execute_fake("malformed"), "GROK_REPORT_ERROR")
         self.assert_error_code(self.execute_fake("stdout_over"), "GROK_REPORT_ERROR")
         self.assert_error_code(self.execute_fake("stderr_over"), "GROK_REPORT_ERROR")
+        self.assert_error_code(self.execute_fake("post_exit_over"), "GROK_REPORT_ERROR")
         self.assert_error_code(self.execute_fake("exit"), "GROK_EXIT_ERROR")
         self.assert_error_code(self.execute_fake("warning"), "GROK_SANDBOX_ERROR")
+
+    def test_symlinked_runs_root_is_rejected_without_artifact_escape(self) -> None:
+        runner = self.require_runner()
+        expected_root = self.test_home / "Library" / "Application Support" / "grokbuild-subagent" / "runs"
+        expected_root.parent.mkdir(parents=True)
+        escape_root = self.fixture_root / "artifact-escape"
+        escape_root.mkdir()
+        expected_root.symlink_to(escape_root, target_is_directory=True)
+
+        with self.assertRaises(runner.BridgeFailure) as raised:
+            runner.create_run()
+        self.assertEqual(raised.exception.code, "ARTIFACT_ERROR")
+
+        with mock.patch.object(runner, "GROK_BIN", self.fake_grok):
+            with mock.patch.dict(os.environ, {"FAKE_GROK_MODE": "valid"}, clear=False):
+                result = runner.execute(
+                    "review",
+                    {"root": str(self.review_root), "prompt": "Inspect the fixture."},
+                    None,
+                )
+        self.assert_error_code(result, "ARTIFACT_ERROR")
+        self.assertIsNone(result["artifacts"])
+        self.assertEqual(list(escape_root.iterdir()), [])
+
+    def test_unhashable_or_non_string_direct_modes_map_to_invalid_input(self) -> None:
+        runner = self.require_runner()
+        prompt_path = self.test_home / "prompt.txt"
+        prompt_path.write_text("prompt\n", encoding="utf-8")
+        for mode in ([], {}, 1, None):
+            with self.subTest(mode=mode):
+                result = runner.execute(
+                    mode,
+                    {"root": str(self.review_root), "prompt": "Inspect the fixture."},
+                    None,
+                )
+                self.assert_error_code(result, "INVALID_INPUT")
+                with self.assertRaises(runner.BridgeFailure) as raised:
+                    runner.grok_argv(mode, prompt_path, self.review_root)
+                self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
     def test_secret_stderr_is_private_and_not_returned(self) -> None:
         result = self.execute_fake("secret")
@@ -240,26 +317,57 @@ class RunnerRootTests(unittest.TestCase):
         runner = self.require_runner()
         token = runner.CancellationToken()
         argv_file = self.test_home / "cancel-argv.json"
+        descendant_pid_file = self.test_home / "cancel-descendant.pid"
+        descendant_status_file = self.test_home / "cancel-descendant-status.json"
         holder: dict[str, Any] = {}
+        captured: list[Any] = []
+
+        real_popen = runner.subprocess.Popen
+
+        def capture_popen(*args: Any, **kwargs: Any) -> Any:
+            process = real_popen(*args, **kwargs)
+            argv = args[0] if args else kwargs.get("args")
+            if argv and "--version" not in argv:
+                captured.append(process)
+            return process
 
         def call() -> None:
             holder["result"] = self.execute_fake(
                 "cancel",
-                extra_env={"FAKE_GROK_ARGV_FILE": str(argv_file), "FAKE_GROK_SLEEP": "5"},
+                extra_env={
+                    "FAKE_GROK_ARGV_FILE": str(argv_file),
+                    "FAKE_GROK_SLEEP": "5",
+                    "FAKE_GROK_CHILD_PID_FILE": str(descendant_pid_file),
+                    "FAKE_GROK_DESCENDANT_STATUS_FILE": str(descendant_status_file),
+                },
                 cancellation=token,
             )
 
-        thread = threading.Thread(target=call)
-        thread.start()
-        deadline = time.monotonic() + 2.0
-        while not argv_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(argv_file.exists(), "fake child did not launch")
-        token.cancel()
-        thread.join(2.0)
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=capture_popen):
+            thread = threading.Thread(target=call)
+            thread.start()
+            deadline = time.monotonic() + 2.0
+            while not argv_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(argv_file.exists(), "fake child did not launch")
+            token.cancel()
+            thread.join(2.0)
         self.assertFalse(thread.is_alive(), "cancellation did not finish before cleanup reserve")
         result = holder["result"]
         self.assert_error_code(result, "GROK_CANCELLED")
+        self.assertEqual(len(captured), 1)
+        self.assertIsNotNone(captured[0].poll())
+        descendant_pid = int(descendant_pid_file.read_text(encoding="ascii"))
+        descendant_status = json_load(descendant_status_file)
+        self.assertIsNotNone(descendant_status["descendant_returncode"])
+        self.assert_pid_reaped(descendant_pid)
+        print(
+            "lifecycle evidence: "
+            f"child_pid={captured[0].pid} child_poll={captured[0].poll()} "
+            f"descendant_pid={descendant_pid} "
+            f"descendant_returncode={descendant_status['descendant_returncode']} "
+            "descendant_reaped=True"
+        )
 
     def test_client_disconnect_alias_cancels_and_reaps_fake_child(self) -> None:
         runner = self.require_runner()
@@ -288,18 +396,49 @@ class RunnerRootTests(unittest.TestCase):
     def test_scaled_timeout_returns_before_host_deadline_and_reaps_child(self) -> None:
         runner = self.require_runner()
         argv_file = self.test_home / "timeout-argv.json"
+        descendant_pid_file = self.test_home / "timeout-descendant.pid"
+        descendant_status_file = self.test_home / "timeout-descendant-status.json"
+        captured: list[Any] = []
+        real_popen = runner.subprocess.Popen
+
+        def capture_popen(*args: Any, **kwargs: Any) -> Any:
+            process = real_popen(*args, **kwargs)
+            argv = args[0] if args else kwargs.get("args")
+            if argv and "--version" not in argv:
+                captured.append(process)
+            return process
+
         with mock.patch.object(runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.20), mock.patch.object(
             runner, "CLEANUP_RESERVE_SEC", 0.30
         ), mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.50):
-            started = time.monotonic()
-            result = self.execute_fake(
-                "timeout",
-                extra_env={"FAKE_GROK_ARGV_FILE": str(argv_file), "FAKE_GROK_SLEEP": "5"},
-            )
-            elapsed = time.monotonic() - started
+            with mock.patch.object(runner.subprocess, "Popen", side_effect=capture_popen):
+                started = time.monotonic()
+                result = self.execute_fake(
+                    "timeout",
+                    extra_env={
+                        "FAKE_GROK_ARGV_FILE": str(argv_file),
+                        "FAKE_GROK_SLEEP": "5",
+                        "FAKE_GROK_CHILD_PID_FILE": str(descendant_pid_file),
+                        "FAKE_GROK_DESCENDANT_STATUS_FILE": str(descendant_status_file),
+                    },
+                )
+                elapsed = time.monotonic() - started
         self.assertLess(elapsed, 0.50)
         self.assert_error_code(result, "GROK_TIMEOUT")
         self.assertTrue(Path(result["artifacts"]["result"]).exists())
+        self.assertEqual(len(captured), 1)
+        self.assertIsNotNone(captured[0].poll())
+        descendant_pid = int(descendant_pid_file.read_text(encoding="ascii"))
+        descendant_status = json_load(descendant_status_file)
+        self.assertIsNotNone(descendant_status["descendant_returncode"])
+        self.assert_pid_reaped(descendant_pid)
+        print(
+            "lifecycle evidence: "
+            f"child_pid={captured[0].pid} child_poll={captured[0].poll()} "
+            f"descendant_pid={descendant_pid} "
+            f"descendant_returncode={descendant_status['descendant_returncode']} "
+            "descendant_reaped=True"
+        )
 
     @staticmethod
     def _git(cwd: Path, *args: str) -> str:
@@ -327,6 +466,18 @@ class RunnerRootTests(unittest.TestCase):
             self.fail(f"expected BridgeFailure({code}), got {type(raised).__name__}: {raised}")
         else:
             self.fail(f"expected BridgeFailure({code})")
+
+    def assert_pid_reaped(self, pid: int) -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                return
+            time.sleep(0.01)
+        self.fail(f"descendant pid {pid} was not dead after parent reaped it")
 
     def test_review_root_accepts_canonical_existing_directory(self) -> None:
         runner = self.require_runner()

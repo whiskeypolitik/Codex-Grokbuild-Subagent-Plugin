@@ -17,6 +17,35 @@ import time
 from pathlib import Path
 
 
+_descendant: subprocess.Popen[bytes] | None = None
+
+
+def _record_descendant_status(returncode: int | None) -> None:
+    path = os.environ.get("FAKE_GROK_DESCENDANT_STATUS_FILE", "")
+    if not path:
+        return
+    _write_json(
+        path,
+        {
+            "descendant_returncode": returncode,
+            "parent_pid": os.getpid(),
+        },
+    )
+
+
+def _handle_term(signum: int, _frame: object) -> None:
+    global _descendant
+    if _descendant is not None:
+        _descendant.terminate()
+        try:
+            _descendant.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            _descendant.kill()
+            _descendant.wait(timeout=2.0)
+        _record_descendant_status(_descendant.returncode)
+    raise SystemExit(128 + signum)
+
+
 def _write_json(path: str, payload: object) -> None:
     if not path:
         return
@@ -31,11 +60,27 @@ def main() -> int:
     _write_json(os.environ.get("FAKE_GROK_ARGV_FILE", ""), sys.argv[1:])
     mode = os.environ.get("FAKE_GROK_MODE", "valid")
     if mode == "timeout" or mode == "cancel":
+        global _descendant
+        signal.signal(signal.SIGTERM, _handle_term)
         child = os.environ.get("FAKE_GROK_CHILD_PID_FILE", "")
         if child:
-            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-            Path(child).write_text(str(sleeper.pid), encoding="ascii")
-        time.sleep(float(os.environ.get("FAKE_GROK_SLEEP", "2")))
+            _descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            Path(child).write_text(str(_descendant.pid), encoding="ascii")
+        else:
+            _descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        sleep_seconds = float(os.environ.get("FAKE_GROK_SLEEP", "2"))
+        time.sleep(sleep_seconds)
+    elif mode == "post_exit_over":
+        report = (
+            "STATUS: DONE\n"
+            "FILES_CHANGED: fake.txt\n"
+            "TESTS_RUN: fake-check\n"
+            "RESULT: fake child completed\n"
+            "CONCERNS:\n"
+        ).encode("utf-8")
+        os.write(2, b"e" * (262144 + 1))
+        os.write(1, report)
+        os._exit(0)
     elif mode == "stderr_over":
         sys.stderr.write("e" * (262144 + 1))
         sys.stderr.flush()

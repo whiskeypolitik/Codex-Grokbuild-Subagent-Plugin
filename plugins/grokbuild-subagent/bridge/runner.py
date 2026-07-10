@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -75,7 +76,12 @@ def validate_review_root(raw_root: Any) -> Path:
     return _canonical_directory(raw_root, "INVALID_ROOT")
 
 
-def _git_output(root: Path, *args: str) -> str:
+def _git_output(root: Path, *args: str, deadline: float | None = None) -> str:
+    timeout = 10.0
+    if deadline is not None:
+        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+        if timeout <= 0:
+            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during worktree validation")
     try:
         completed = subprocess.run(
             ["git", "-C", str(root), *args],
@@ -84,9 +90,13 @@ def _git_output(root: Path, *args: str) -> str:
             stderr=subprocess.PIPE,
             shell=False,
             check=False,
-            timeout=10,
+            timeout=timeout,
             text=True,
         )
+    except subprocess.TimeoutExpired as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during worktree validation") from exc
+        raise _failure("INVALID_WORKTREE", "git worktree validation timed out") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise _failure("INVALID_WORKTREE", "git worktree validation failed") from exc
     if completed.returncode != 0:
@@ -94,7 +104,7 @@ def _git_output(root: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
-def validate_linked_worktree(raw_root: Any) -> Path:
+def validate_linked_worktree(raw_root: Any, *, deadline: float | None = None) -> Path:
     """Validate a canonical, clean, linked Git worktree without mutation."""
 
     root = _canonical_directory(raw_root, "INVALID_WORKTREE")
@@ -124,17 +134,17 @@ def validate_linked_worktree(raw_root: Any) -> Path:
     if not target_path.is_dir():
         raise _failure("INVALID_WORKTREE", "worktree control target is not a directory")
 
-    show_top = _git_output(root, "rev-parse", "--show-toplevel")
+    show_top = _git_output(root, "rev-parse", "--show-toplevel", deadline=deadline)
     try:
         if Path(show_top).resolve(strict=True) != root:
             raise _failure("INVALID_WORKTREE", "root is not the worktree top level")
     except (OSError, RuntimeError, ValueError) as exc:
         raise _failure("INVALID_WORKTREE", "worktree top level is invalid") from exc
-    if _git_output(root, "rev-parse", "--is-inside-work-tree") != "true":
+    if _git_output(root, "rev-parse", "--is-inside-work-tree", deadline=deadline) != "true":
         raise _failure("INVALID_WORKTREE", "root is not inside a worktree")
-    if _git_output(root, "rev-parse", "--is-bare-repository") == "true":
+    if _git_output(root, "rev-parse", "--is-bare-repository", deadline=deadline) == "true":
         raise _failure("INVALID_WORKTREE", "bare repositories are not linked worktrees")
-    common_text = _git_output(root, "rev-parse", "--git-common-dir")
+    common_text = _git_output(root, "rev-parse", "--git-common-dir", deadline=deadline)
     try:
         common_dir = Path(common_text).expanduser()
         if not common_dir.is_absolute():
@@ -147,7 +157,13 @@ def validate_linked_worktree(raw_root: Any) -> Path:
         if isinstance(exc, BridgeFailure):
             raise
         raise _failure("INVALID_WORKTREE", "linked worktree metadata is invalid") from exc
-    status = _git_output(root, "status", "--porcelain=v1", "--untracked-files=all")
+    status = _git_output(
+        root,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        deadline=deadline,
+    )
     if status:
         raise _failure("INVALID_WORKTREE", "linked worktree is dirty")
     return root
@@ -164,7 +180,7 @@ def _canonical_path(value: Any) -> Path:
 def grok_argv(mode: str, prompt_path: Any, root: Any) -> list[str]:
     """Construct the complete, deterministic top-level Grok argv."""
 
-    if mode not in {"review", "task"}:
+    if not isinstance(mode, str) or mode not in {"review", "task"}:
         raise _failure("INVALID_INPUT", "mode must be review or task")
     canonical_root = _canonical_path(root)
     canonical_prompt = _canonical_path(prompt_path)
@@ -285,13 +301,19 @@ def _terminate_process(process: Any, *, budget_sec: float | None = None) -> None
     except (OSError, TypeError, ValueError):
         group = int(getattr(process, "pid", 0) or 0)
     if group:
-        _signal_process_group(group, signal.SIGTERM)
-    grace = min(float(TERMINATION_GRACE_SEC), max(0.01, budget * 0.5))
+        _signal_process_group(group, signal.SIGTERM if budget > 0 else signal.SIGKILL)
+    if budget <= 0:
+        try:
+            process.wait(timeout=0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return
+    grace = min(float(TERMINATION_GRACE_SEC), budget * 0.5)
     while process.poll() is None and time.monotonic() - started < grace:
         time.sleep(0.005)
     if process.poll() is None and group:
         _signal_process_group(group, signal.SIGKILL)
-    remaining = max(0.01, budget - (time.monotonic() - started))
+    remaining = max(0.0, budget - (time.monotonic() - started))
     try:
         process.wait(timeout=remaining)
     except (OSError, subprocess.TimeoutExpired):
@@ -300,7 +322,7 @@ def _terminate_process(process: Any, *, budget_sec: float | None = None) -> None
         except (OSError, AttributeError):
             pass
         try:
-            process.wait(timeout=max(0.01, min(remaining, 0.25)))
+            process.wait(timeout=max(0.0, min(remaining, 0.25)))
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -308,8 +330,25 @@ def _terminate_process(process: Any, *, budget_sec: float | None = None) -> None
 def _artifact_root() -> Path:
     home = os.environ.get("HOME")
     if home:
-        return Path(home).expanduser().resolve(strict=False) / _RUNS_RELATIVE
-    return Path.home().resolve(strict=False) / _RUNS_RELATIVE
+        return Path(home).expanduser().resolve(strict=True) / _RUNS_RELATIVE
+    return Path.home().resolve(strict=True) / _RUNS_RELATIVE
+
+
+def _ensure_private_directory(path: Path, *, private: bool) -> None:
+    try:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            path.mkdir(mode=_ARTIFACT_DIR_MODE)
+            mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            raise _failure("ARTIFACT_ERROR", "private artifact root must not contain symlinks")
+        if private:
+            path.chmod(_ARTIFACT_DIR_MODE)
+    except BridgeFailure:
+        raise
+    except OSError as exc:
+        raise _failure("ARTIFACT_ERROR", "private run artifacts could not be created") from exc
 
 
 def create_run() -> Path:
@@ -317,12 +356,25 @@ def create_run() -> Path:
 
     try:
         root = _artifact_root()
-        root.mkdir(parents=True, exist_ok=True, mode=_ARTIFACT_DIR_MODE)
-        root.chmod(_ARTIFACT_DIR_MODE)
+        home = root
+        for _ in _RUNS_RELATIVE.parts:
+            home = home.parent
+        current = home
+        for component in _RUNS_RELATIVE.parts:
+            current = current / component
+            _ensure_private_directory(current, private=component == _RUNS_RELATIVE.parts[-1])
+        root = current
+        physical_root = root.resolve(strict=True)
+        if not physical_root.is_relative_to(home.resolve(strict=True)):
+            raise _failure("ARTIFACT_ERROR", "private artifact root escaped HOME")
         run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=str(root)))
         run_dir.chmod(_ARTIFACT_DIR_MODE)
+        if not run_dir.resolve(strict=True).is_relative_to(physical_root):
+            raise _failure("ARTIFACT_ERROR", "private run directory escaped its root")
         return run_dir
-    except OSError as exc:
+    except BridgeFailure:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
         raise _failure("ARTIFACT_ERROR", "private run artifacts could not be created") from exc
 
 
@@ -354,10 +406,15 @@ def _write_json_private(path: Path, value: Mapping[str, Any]) -> None:
     _write_private(path, encoded)
 
 
-def _probe_version() -> str:
+def _probe_version(*, deadline: float | None = None) -> str:
     binary = Path(GROK_BIN)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise _failure("GROK_EXEC_ERROR", "fixed Grok executable is unavailable")
+    timeout = float(_VERSION_TIMEOUT_SEC)
+    if deadline is not None:
+        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+        if timeout <= 0:
+            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during version probe")
     try:
         completed = subprocess.run(
             [str(binary), "--version"],
@@ -366,8 +423,12 @@ def _probe_version() -> str:
             stderr=subprocess.PIPE,
             shell=False,
             check=False,
-            timeout=_VERSION_TIMEOUT_SEC,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during version probe") from exc
+        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe timed out") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe failed") from exc
     if completed.returncode != 0:
@@ -405,6 +466,9 @@ def _run_child(
     argv: list[str],
     root: Path,
     cancellation: Any,
+    *,
+    child_deadline: float | None = None,
+    host_deadline: float | None = None,
 ) -> tuple[bytes, bytes, int | None, str | None]:
     try:
         process = subprocess.Popen(
@@ -449,36 +513,49 @@ def _run_child(
         reader.start()
 
     started = time.monotonic()
+    if child_deadline is None:
+        child_deadline = started + float(DEFAULT_WALL_TIMEOUT_SEC)
+    if host_deadline is None:
+        host_deadline = child_deadline + float(CLEANUP_RESERVE_SEC)
+    cleanup_deadline = host_deadline
     lifecycle_code: str | None = None
+    termination_started = False
+
+    def terminate_once() -> None:
+        nonlocal termination_started
+        if termination_started:
+            return
+        termination_started = True
+        remaining = max(0.0, cleanup_deadline - time.monotonic())
+        _terminate_process(process, budget_sec=remaining)
+
     try:
         while process.poll() is None:
             if _is_cancelled(cancellation):
                 lifecycle_code = "GROK_CANCELLED"
-                _terminate_process(process)
                 break
             if stdout_overflow.is_set() or stderr_overflow.is_set():
                 lifecycle_code = "GROK_REPORT_ERROR"
-                _terminate_process(process)
                 break
-            if time.monotonic() - started >= DEFAULT_WALL_TIMEOUT_SEC:
+            now = time.monotonic()
+            if now >= child_deadline or now >= cleanup_deadline:
                 lifecycle_code = "GROK_TIMEOUT"
-                _terminate_process(process)
                 break
             time.sleep(0.005)
-        if lifecycle_code is None:
-            # The child can exit between loop polls (especially after the
-            # cancellation token sends TERM), so inspect lifecycle signals one
-            # final time before treating its exit status as normal.
-            if _is_cancelled(cancellation):
-                lifecycle_code = "GROK_CANCELLED"
-            elif stdout_overflow.is_set() or stderr_overflow.is_set():
-                lifecycle_code = "GROK_REPORT_ERROR"
         if process.poll() is None:
-            _terminate_process(process)
+            terminate_once()
         try:
-            process.wait(timeout=max(0.01, min(CLEANUP_RESERVE_SEC, 1.0)))
+            remaining = max(0.0, cleanup_deadline - time.monotonic())
+            process.wait(timeout=remaining)
         except (OSError, subprocess.TimeoutExpired):
-            _terminate_process(process, budget_sec=min(CLEANUP_RESERVE_SEC, 0.25))
+            try:
+                process.kill()
+            except (OSError, AttributeError):
+                pass
+            try:
+                process.wait(timeout=0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     finally:
         if isinstance(cancellation, CancellationToken):
             cancellation.clear_process_group()
@@ -489,16 +566,26 @@ def _run_child(
                     clear()
                 except Exception:
                     pass
+        for reader in readers:
+            reader.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
         for stream in (getattr(process, "stdout", None), getattr(process, "stderr", None)):
             try:
                 if stream is not None:
                     stream.close()
             except (OSError, ValueError):
                 pass
-        join_budget = max(0.01, min(float(CLEANUP_RESERVE_SEC), 1.0))
-        join_started = time.monotonic()
         for reader in readers:
-            reader.join(timeout=max(0.01, join_budget - (time.monotonic() - join_started)))
+            if reader.is_alive():
+                reader.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+
+    # Reader threads can observe a final oversized chunk after the process has
+    # exited and after the main polling loop's last overflow check.  Classify
+    # only after the bounded join/drain so an oversized stream cannot succeed.
+    if lifecycle_code is None:
+        if _is_cancelled(cancellation):
+            lifecycle_code = "GROK_CANCELLED"
+        elif stdout_overflow.is_set() or stderr_overflow.is_set():
+            lifecycle_code = "GROK_REPORT_ERROR"
 
     return bytes(stdout_data[:MAX_STDOUT_BYTES]), bytes(stderr_data[:MAX_STDERR_BYTES]), process.poll(), lifecycle_code
 
@@ -518,9 +605,20 @@ def _result_with_artifacts(
     return result_payload(outcome, code, report, artifacts)
 
 
+def _require_budget(deadline: float, message: str) -> None:
+    if time.monotonic() >= deadline:
+        raise _failure("GROK_TIMEOUT", message)
+
+
 def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, object]:
     """Validate, launch, bound, reap, and serialize one Grok child run."""
 
+    started = time.monotonic()
+    host_deadline = started + float(MCP_TOOL_TIMEOUT_SEC)
+    child_deadline = min(
+        started + float(DEFAULT_WALL_TIMEOUT_SEC),
+        host_deadline - float(CLEANUP_RESERVE_SEC),
+    )
     run_dir: Path | None = None
     artifacts: dict[str, str] | None = None
     version: str | None = None
@@ -530,13 +628,14 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
     stdout = b""
     stderr = b""
     try:
-        if mode not in {"review", "task"}:
+        if not isinstance(mode, str) or mode not in {"review", "task"}:
             raise _failure("INVALID_INPUT", "mode must be review or task")
         parsed = parse_tool_input(_normalise_input(tool_input))
         if mode == "review":
             root = validate_review_root(parsed.root)
         else:
-            root = validate_linked_worktree(parsed.root)
+            root = validate_linked_worktree(parsed.root, deadline=host_deadline)
+        _require_budget(host_deadline, "MCP tool budget expired during root validation")
         if _is_cancelled(cancellation):
             raise _failure("GROK_CANCELLED", "run cancelled before launch")
 
@@ -549,11 +648,14 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             raise _failure("INVALID_INPUT", "prompt exceeds its byte bound")
         _write_private(prompt_path, prompt_bytes)
 
-        version = _probe_version()
+        _require_budget(host_deadline, "MCP tool budget expired before version probe")
+        version = _probe_version(deadline=host_deadline)
+        _require_budget(host_deadline, "MCP tool budget expired during version probe")
         if mode == "task":
             # Coordinator selected the worktree; repeat the read-only check at
             # the last possible point before the child launch.
-            root = validate_linked_worktree(parsed.root)
+            root = validate_linked_worktree(parsed.root, deadline=child_deadline)
+        _require_budget(child_deadline, "MCP tool budget expired before Grok launch")
         argv = grok_argv(mode, prompt_path, root)
         _write_json_private(
             Path(artifacts["provenance"]),
@@ -564,7 +666,14 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
                 "version": version,
             },
         )
-        stdout, stderr, returncode, lifecycle_code = _run_child(argv, root, cancellation)
+        _require_budget(child_deadline, "MCP tool budget expired before Grok launch")
+        stdout, stderr, returncode, lifecycle_code = _run_child(
+            argv,
+            root,
+            cancellation,
+            child_deadline=child_deadline,
+            host_deadline=host_deadline,
+        )
         _write_private(Path(artifacts["stdout"]), stdout)
         _write_private(Path(artifacts["stderr"]), stderr)
 
