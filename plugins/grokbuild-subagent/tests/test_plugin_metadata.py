@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import unittest
 from pathlib import Path
 
@@ -16,18 +15,14 @@ MCP_PATH = PLUGIN_ROOT / ".mcp.json"
 
 
 class PluginMetadataTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.marketplace = json.loads(MARKETPLACE_PATH.read_text(encoding="utf-8"))
-        cls.manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-        cls.mcp = json.loads(MCP_PATH.read_text(encoding="utf-8"))
-
     def test_marketplace_identity_and_policy(self) -> None:
-        self.assertEqual(self.marketplace["name"], "personal")
-        self.assertEqual(self.marketplace["interface"], {"displayName": "Personal"})
-        self.assertEqual(len(self.marketplace["plugins"]), 1)
+        self.assertTrue(MARKETPLACE_PATH.is_file(), f"Missing required file: {MARKETPLACE_PATH}")
+        marketplace = json.loads(MARKETPLACE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(marketplace["name"], "personal")
+        self.assertEqual(marketplace["interface"], {"displayName": "Personal"})
+        self.assertEqual(len(marketplace["plugins"]), 1)
 
-        entry = self.marketplace["plugins"][0]
+        entry = marketplace["plugins"][0]
         self.assertEqual(entry["name"], "grokbuild-subagent")
         self.assertEqual(
             entry["source"],
@@ -40,15 +35,17 @@ class PluginMetadataTests(unittest.TestCase):
         self.assertEqual(entry["category"], "Productivity")
 
     def test_manifest_identity_interface_and_component_scope(self) -> None:
-        self.assertEqual(self.manifest["name"], "grokbuild-subagent")
-        self.assertRegex(self.manifest["version"], r"^\d+\.\d+\.\d+$")
-        self.assertTrue(self.manifest["description"].strip())
-        self.assertEqual(self.manifest["author"]["name"], "Andrew Gordon")
-        self.assertEqual(self.manifest["mcpServers"], "./.mcp.json")
+        self.assertTrue(MANIFEST_PATH.is_file(), f"Missing required file: {MANIFEST_PATH}")
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["name"], "grokbuild-subagent")
+        self.assertRegex(manifest["version"], r"^\d+\.\d+\.\d+$")
+        self.assertTrue(manifest["description"].strip())
+        self.assertEqual(manifest["author"]["name"], "Andrew Gordon")
+        self.assertEqual(manifest["mcpServers"], "./.mcp.json")
         for optional_component in ("skills", "hooks", "apps"):
-            self.assertNotIn(optional_component, self.manifest)
+            self.assertNotIn(optional_component, manifest)
 
-        interface = self.manifest["interface"]
+        interface = manifest["interface"]
         self.assertEqual(interface["displayName"], "GrokBuild Subagent")
         self.assertTrue(interface["shortDescription"].strip())
         self.assertTrue(interface["longDescription"].strip())
@@ -58,7 +55,7 @@ class PluginMetadataTests(unittest.TestCase):
         self.assertLessEqual(len(interface["defaultPrompt"]), 3)
         self.assertTrue(all(isinstance(prompt, str) and prompt.strip() for prompt in interface["defaultPrompt"]))
 
-        serialized = json.dumps(self.manifest)
+        serialized = json.dumps(manifest)
         for forbidden in (
             "--tools",
             "--disallowed-tools",
@@ -71,8 +68,10 @@ class PluginMetadataTests(unittest.TestCase):
             self.assertNotIn(forbidden, serialized)
 
     def test_mcp_command_tools_approval_and_host_timeouts(self) -> None:
-        self.assertEqual(set(self.mcp), {"mcpServers"})
-        servers = self.mcp["mcpServers"]
+        self.assertTrue(MCP_PATH.is_file(), f"Missing required file: {MCP_PATH}")
+        mcp = json.loads(MCP_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(set(mcp), {"mcpServers"})
+        servers = mcp["mcpServers"]
         self.assertEqual(set(servers), {"grokbuild-subagent"})
         server = servers["grokbuild-subagent"]
         self.assertEqual(server["command"], "/opt/homebrew/bin/python3")
