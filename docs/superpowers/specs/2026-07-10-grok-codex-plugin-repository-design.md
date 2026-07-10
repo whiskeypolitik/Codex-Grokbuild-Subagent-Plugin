@@ -83,14 +83,21 @@ invented plugin field:
 
 The installed `/Applications/ChatGPT.app/Contents/Resources/codex` reports
 `codex-cli 0.144.0-alpha.4`. A read-only `codex -c` schema probe accepts the
-shape above and `mcp get --json` reports the two enabled tools and the `30` and
-`300` second timeouts. An invalid approval value is rejected and names the
-supported enum `auto | prompt | writes | approve`. `mcp get --json` does not
-echo approval modes, so the offline metadata test must inspect the exact
+shape above and `mcp get --json` reports the two enabled tools and the `30.0`
+and `300.0` second timeouts. An invalid approval value is rejected and names
+the supported enum `auto | prompt | writes | approve`. `mcp get --json` does
+not echo approval modes, so the offline metadata test must inspect the exact
 `.mcp.json` shape and live acceptance evidence must count approval requests:
 zero for `grok_review`, exactly one for `grok_task`, with the task child
 starting only after that approval. The bridge, not Codex metadata, adds
 `--always-approve` to the task-mode Grok argv after the approved MCP call.
+
+The installed `/Users/andrewgordon/.grok/bin/grok --help` reports the
+top-level options `--cwd`, `--prompt-file`, `--output-format` (values
+`plain | json | streaming-json`), `--sandbox`, and `--always-approve`; `--version`
+reports `grok 0.2.93`. The bridge uses the top-level invocation form below;
+the separate `grok agent` command is a transport interface and is not part of
+this child contract.
 
 ## Corrected runtime policy
 
@@ -126,10 +133,20 @@ it exists, is executable, and can report a non-empty version. Record the
 observed version in private provenance without rejecting a compatible future
 version solely because it is not an old exact pin.
 
-Use prompt files, `shell=False`, bounded stdout/stderr, one practical wall
-timeout constant, cancellation and client-disconnect handling, process-group
-termination and reaping, private run artifacts, typed failures, and no raw
-secrets in results or logs. Define the exact stderr substring
+Use prompt files, `shell=False`, bounded stdout/stderr, one practical child
+wall-timeout constant, cancellation and client-disconnect handling,
+process-group termination and reaping, private run artifacts, typed failures,
+and no raw secrets in results or logs. The MCP host deadline remains
+`MCP_TOOL_TIMEOUT_SEC = 300`, matching `.mcp.json` `tool_timeout_sec`. The
+runner's primary child limit is `DEFAULT_WALL_TIMEOUT_SEC = 240`; reserve a
+fixed `CLEANUP_RESERVE_SEC = 60` after that deadline for process-group
+termination, a `TERMINATION_GRACE_SEC = 5` TERM-to-KILL grace, reaping, bounded
+artifact writes, and result serialization. Keep this as a fixed strict margin,
+not a timeout-calculation framework: `240 + 60 = 300`, and every timeout,
+cancellation, or disconnect path must complete cleanup and return before the
+MCP host deadline. Deterministic fake-child tests use scaled copies of these
+constants to prove the child is reaped and the typed result/artifacts are
+returned before the host deadline. Define the exact stderr substring
 `GROK_FAIL_OPEN_WARNING = "Sandbox could not be applied, continuing without sandbox"`,
 observed in the installed `/Users/andrewgordon/.grok/bin/grok` binary's string
 table. If captured stderr contains this substring, reject that invocation as
@@ -161,6 +178,47 @@ CONCERNS:
 Validate the five required headers, output bounds, and basic consistency; do
 not build a large grammar or provenance framework.
 
+For every child, construct the complete deterministic argv in this order:
+
+```text
+common = [
+  "/Users/andrewgordon/.grok/bin/grok",
+  "--cwd", str(canonical_root),
+  "--prompt-file", str(prompt_path),
+  "--output-format", "plain",
+]
+review = common + ["--sandbox", "read-only"]
+task = common + ["--sandbox", "workspace", "--always-approve"]
+```
+
+`canonical_root` and `prompt_path` are absolute paths. Do not add
+`--tools`, `--disallowed-tools`, `--deny`, any web/MCP/memory/subagent
+disabler, `--max-turns`, or another turn cap. Launch this exact argv with
+`shell=False`, `stdin=DEVNULL`, `cwd=str(canonical_root)`, and
+`start_new_session=True` so the process group can be terminated and reaped.
+Persist the selected canonical root, prompt path, complete argv, and observed
+version in private provenance; return only safe artifact paths and parsed
+report data.
+
+`build_prompt(mode, user_prompt)` keeps the user task first, then adds exactly
+one mode instruction: `Execution mode: review. Use the built-in read-only
+sandbox. Do not modify the repository.` for review, or `Execution mode: task.
+Use the built-in workspace sandbox. Make only the requested changes in the
+selected linked worktree.` for task. It then requires a terminal report with
+these exact ordered headers, each appearing once:
+
+```text
+STATUS: DONE | DONE_WITH_CONCERNS | BLOCKED
+FILES_CHANGED:
+TESTS_RUN:
+RESULT:
+CONCERNS:
+```
+
+Prompt-content tests must assert the user task, exact mode instruction, exact
+header order, and the three allowed statuses. Report
+parsing recognizes only those five headers and statuses.
+
 Use these named bounds and failure codes rather than an open-ended contract:
 
 - `MAX_ROOT_BYTES = 4096`, `MAX_PROMPT_BYTES = 65536`,
@@ -189,13 +247,17 @@ Use these named bounds and failure codes rather than an open-ended contract:
 
 The public MCP surface contains exactly `grok_review` and `grok_task`. Tests
 cover metadata and marketplace agreement, MCP initialize/list/call behavior,
-input validation, sandbox selection, linked-worktree validation, argv absence
-of every superseded restriction and turn cap, prompt files, report parsing,
-bounded/malformed output, missing or non-executable Grok, non-zero exit,
-timeout, cancellation, disconnect, process-group reaping, fail-open warning
+input validation, sandbox selection, linked-worktree validation, the complete
+argv (including canonical root, prompt file, plain output, sandbox, and
+task-only approval), absence of every superseded restriction and turn cap,
+prompt contents, report parsing, bounded/malformed output, missing or
+non-executable Grok, non-zero exit, timeout, cancellation, disconnect,
+process-group reaping, cleanup before the host deadline, fail-open warning
 rejection, private artifact permissions, secret-safe results, and the
 cachebuster/update flow. Offline tests use a fake Grok child and do not invoke
-the real binary.
+the real binary. The fake timeout test scales the 240/60/300 values down,
+records process-group termination and `poll()` reaping, and asserts that
+artifacts and the typed result are returned before the scaled host deadline.
 
 After those checks pass, live acceptance uses the actual installed plugin: a
 disposable `grok_review` repository and a disposable clean linked-worktree
@@ -207,9 +269,11 @@ separate approval-probe plugin is created. Cancellation, disconnect, process
 reaping, output-limit, and fail-open-warning behavior remain deterministic
 fake-child offline/MCP tests. The cancellation fake child sleeps until the
 runner/server lifecycle path terminates and reaps it, producing
-`GROK_CANCELLED`; the fail-open fake child emits the exact
-`GROK_FAIL_OPEN_WARNING` substring and produces `GROK_SANDBOX_ERROR`. Live
-acceptance does not manufacture fault triggers or sentinel infrastructure.
+`GROK_CANCELLED`; the timeout fake child exceeds the scaled child deadline and
+proves cleanup/result return before the scaled host deadline; the fail-open
+fake child emits the exact `GROK_FAIL_OPEN_WARNING` substring and produces
+`GROK_SANDBOX_ERROR`. Live acceptance does not manufacture fault triggers or
+sentinel infrastructure.
 
 ## Git boundaries and success criteria
 
