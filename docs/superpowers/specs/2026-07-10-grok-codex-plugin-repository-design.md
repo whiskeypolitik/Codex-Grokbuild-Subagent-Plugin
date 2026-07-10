@@ -129,9 +129,12 @@ version solely because it is not an old exact pin.
 Use prompt files, `shell=False`, bounded stdout/stderr, one practical wall
 timeout constant, cancellation and client-disconnect handling, process-group
 termination and reaping, private run artifacts, typed failures, and no raw
-secrets in results or logs. If the child emits Grok's known fail-open sandbox
-warning, reject that invocation with a typed process failure; this is a small
-stderr check, not a monitoring subsystem.
+secrets in results or logs. Define the exact stderr substring
+`GROK_FAIL_OPEN_WARNING = "Sandbox could not be applied, continuing without sandbox"`,
+observed in the installed `/Users/andrewgordon/.grok/bin/grok` binary's string
+table. If captured stderr contains this substring, reject that invocation as
+`GROK_SANDBOX_ERROR`. This is a small stderr check, not a
+monitoring, sentinel, or event-correlation subsystem.
 
 Review accepts a canonical existing directory. Task additionally accepts only
 a canonical, clean, linked Git worktree selected by the coordinator. The
@@ -168,9 +171,12 @@ Use these named bounds and failure codes rather than an open-ended contract:
   `GROK_CANCELLED`, `GROK_SANDBOX_ERROR`, `GROK_EXIT_ERROR`, and
   `GROK_REPORT_ERROR`. Input/root/worktree failures happen before a child;
   artifact failures cover private run creation or permissions;
-  `GROK_EXEC_ERROR` covers binary/version/spawn failure; timeout and
-  cancellation cover elapsed-time and client-disconnect termination;
-  `GROK_SANDBOX_ERROR` covers the known fail-open warning; exit error covers a
+  `GROK_EXEC_ERROR` covers binary/version/spawn failure; timeout covers
+  elapsed-time termination; cancellation covers only the runner/server
+  cancellation-token or client-disconnect lifecycle termination, and report
+  parsing never recognizes a cancellation marker or emits `GROK_CANCELLED`.
+  `GROK_SANDBOX_ERROR` covers stderr containing the exact
+  `GROK_FAIL_OPEN_WARNING` substring; exit error covers a
   non-zero child status; and report error covers invalid, malformed, or
   over-bound output. No other bridge failure codes are exposed.
 - A successful child report (`DONE`, `DONE_WITH_CONCERNS`, or `BLOCKED`) has
@@ -199,8 +205,11 @@ real test or verification command, the five-header report, exactly one Codex
 approval before the child starts, and `--always-approve` in the task argv. No
 separate approval-probe plugin is created. Cancellation, disconnect, process
 reaping, output-limit, and fail-open-warning behavior remain deterministic
-fake-child offline/MCP tests; live acceptance does not manufacture fault
-triggers or sentinel infrastructure.
+fake-child offline/MCP tests. The cancellation fake child sleeps until the
+runner/server lifecycle path terminates and reaps it, producing
+`GROK_CANCELLED`; the fail-open fake child emits the exact
+`GROK_FAIL_OPEN_WARNING` substring and produces `GROK_SANDBOX_ERROR`. Live
+acceptance does not manufacture fault triggers or sentinel infrastructure.
 
 ## Git boundaries and success criteria
 
