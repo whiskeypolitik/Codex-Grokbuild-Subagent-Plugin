@@ -18,11 +18,13 @@ class PluginMetadataTests(unittest.TestCase):
     def test_marketplace_identity_and_policy(self) -> None:
         self.assertTrue(MARKETPLACE_PATH.is_file(), f"Missing required file: {MARKETPLACE_PATH}")
         marketplace = json.loads(MARKETPLACE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(set(marketplace), {"name", "interface", "plugins"})
         self.assertEqual(marketplace["name"], "personal")
         self.assertEqual(marketplace["interface"], {"displayName": "Personal"})
         self.assertEqual(len(marketplace["plugins"]), 1)
 
         entry = marketplace["plugins"][0]
+        self.assertEqual(set(entry), {"name", "source", "policy", "category"})
         self.assertEqual(entry["name"], "grokbuild-subagent")
         self.assertEqual(
             entry["source"],
@@ -37,35 +39,39 @@ class PluginMetadataTests(unittest.TestCase):
     def test_manifest_identity_interface_and_component_scope(self) -> None:
         self.assertTrue(MANIFEST_PATH.is_file(), f"Missing required file: {MANIFEST_PATH}")
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(manifest),
+            {"name", "version", "description", "author", "interface", "mcpServers"},
+        )
         self.assertEqual(manifest["name"], "grokbuild-subagent")
         self.assertRegex(manifest["version"], r"^\d+\.\d+\.\d+$")
         self.assertTrue(manifest["description"].strip())
+        self.assertEqual(set(manifest["author"]), {"name"})
         self.assertEqual(manifest["author"]["name"], "Andrew Gordon")
         self.assertEqual(manifest["mcpServers"], "./.mcp.json")
-        for optional_component in ("skills", "hooks", "apps"):
-            self.assertNotIn(optional_component, manifest)
 
         interface = manifest["interface"]
+        self.assertEqual(
+            set(interface),
+            {
+                "displayName",
+                "shortDescription",
+                "longDescription",
+                "developerName",
+                "category",
+                "capabilities",
+                "defaultPrompt",
+            },
+        )
         self.assertEqual(interface["displayName"], "GrokBuild Subagent")
         self.assertTrue(interface["shortDescription"].strip())
         self.assertTrue(interface["longDescription"].strip())
         self.assertEqual(interface["developerName"], "Andrew Gordon")
         self.assertEqual(interface["category"], "Productivity")
+        self.assertEqual(interface["capabilities"], ["Review", "Write"])
         self.assertGreaterEqual(len(interface["defaultPrompt"]), 1)
         self.assertLessEqual(len(interface["defaultPrompt"]), 3)
         self.assertTrue(all(isinstance(prompt, str) and prompt.strip() for prompt in interface["defaultPrompt"]))
-
-        serialized = json.dumps(manifest)
-        for forbidden in (
-            "--tools",
-            "--disallowed-tools",
-            "--deny",
-            "--disable-web-search",
-            "--no-memory",
-            "--no-subagents",
-            "--max-turns",
-        ):
-            self.assertNotIn(forbidden, serialized)
 
     def test_mcp_command_tools_approval_and_host_timeouts(self) -> None:
         self.assertTrue(MCP_PATH.is_file(), f"Missing required file: {MCP_PATH}")
@@ -74,6 +80,19 @@ class PluginMetadataTests(unittest.TestCase):
         servers = mcp["mcpServers"]
         self.assertEqual(set(servers), {"grokbuild-subagent"})
         server = servers["grokbuild-subagent"]
+        self.assertEqual(
+            set(server),
+            {
+                "command",
+                "args",
+                "cwd",
+                "enabled_tools",
+                "default_tools_approval_mode",
+                "tools",
+                "startup_timeout_sec",
+                "tool_timeout_sec",
+            },
+        )
         self.assertEqual(server["command"], "/opt/homebrew/bin/python3")
         self.assertEqual(server["args"], ["-m", "bridge.server"])
         self.assertEqual(
@@ -91,18 +110,6 @@ class PluginMetadataTests(unittest.TestCase):
         )
         self.assertEqual(server["startup_timeout_sec"], 30)
         self.assertEqual(server["tool_timeout_sec"], 300)
-
-        serialized = json.dumps(server)
-        for forbidden in (
-            "--tools",
-            "--disallowed-tools",
-            "--deny",
-            "--disable-web-search",
-            "--no-memory",
-            "--no-subagents",
-            "--max-turns",
-        ):
-            self.assertNotIn(forbidden, serialized)
 
 
 if __name__ == "__main__":
