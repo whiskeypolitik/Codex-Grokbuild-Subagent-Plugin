@@ -1,179 +1,162 @@
 # GrokBuild ACP Bridge Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+**Status:** executable plan paired with `docs/superpowers/specs/2026-07-11-grokbuild-acp-bridge-design.md`, remediated after the Sol High review.
 
-**Goal:** Replace the plain-output Grok child with one fresh standard-library Python ACP v1 session per MCP call while preserving the exact two-tool MCP surface, approval policy, filesystem/worktree safety, private artifacts, and bounded lifecycle.
+**Starting point:** after a fresh Sol High READY review of the two ACP documents, the coordinator records the reviewed docs HEAD with `git rev-parse HEAD`. The implementation starts from that recorded SHA or an explicitly reviewed successor. The plan never assumes 73b2442 or f184a15.
 
-**Architecture:** Add one cohesive `bridge/acp.py` client that speaks ACP v1 NDJSON JSON-RPC over a bidirectional child stdio stream. Migrate contracts and runner atomically to an ACP-derived result, keep server/metadata boundaries narrow, and use a deterministic fake ACP peer for every offline transport and lifecycle test. ACP negotiation, sandbox proof, recursion checks, permission policy, and Git-derived facts all fail closed.
+**Protocol sources:** use the official ACP v1 schema at commit [71f3a052169a23ddfa77f5c4f3120c0f860e33ca](https://github.com/agentclientprotocol/agent-client-protocol/tree/71f3a052169a23ddfa77f5c4f3120c0f860e33ca), specifically `schema/v1/schema.json`, and the official initialization, session-setup, prompt-turn, tool-calls, cancellation, and transports pages. The external reuse audit is `/private/tmp/grokbuild-subagent-sdd/acp-external-reuse-audit-sol.md` for `VasiHemanth/grok-build-plugin` at commit `336d904959c191d42864c2f37fc57c534ac55573`; it is reference-only and no code is reused.
 
-**Tech Stack:** `/opt/homebrew/bin/python3`, Python standard library only in production, `subprocess`, `threading`, `queue`, `json`, `fcntl`, Git, `unittest`, the fixed executable `/Users/andrewgordon/.grok/bin/grok`, Codex MCP metadata, and local plugin-creator cachebuster/validator helpers.
+## Global rules and gates
 
-## Global Constraints
+- Production is `/opt/homebrew/bin/python3` and Python standard library only. The public MCP surface is exactly `grok_review` and `grok_task`.
+- ACP v1 stdio is the only child transport. There is no legacy transport, compatibility path, fallback, streaming-JSON path, prose parser, prose-derived status/file/test inference, or persistent bridge session.
+- Review launches `/Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio` with `GROK_SANDBOX=read-only`. Task launches the same argv after the one outer Codex approval, with inherited `GROK_SANDBOX` removed. No `--sandbox`, `--allow`, `--permission-mode`, `--tools`, `--disallowed-tools`, `--deny`, capability disabler, or turn cap is allowed.
+- The child wall budget is 240 seconds, the host budget is 300 seconds, and cleanup reserve is 60 seconds (`240 + 60 = 300`). Protocol grace is 5 seconds and TERM grace is 5 seconds. Every finalizer action uses the original monotonic deadline.
+- Every code-changing task boundary runs the complete existing suite and all relevant new tests. A task is not complete on a focused pass. Expected result is `OK`, with the original baseline still reporting 82/82 and no skipped, hanging, or orphaned process/thread.
+- Preparatory ACP modules/tests may coexist unselected while the old runtime still builds. They contain no production selector or fallback. One atomic cutover then migrates every production and test path and deletes the old prompt/parser/report/argv/fake fixture paths.
+- The remediation writer is Luna Max. Sol High performs the independent audit and re-review. Terra is not used. A nested worker never satisfies outer approval evidence.
+- No remote, push, pull request, publication, or changes to `/Users/andrewgordon/Documents/Local AI TPS Optimization` are authorized.
 
-- Repository is `/Users/andrewgordon/Projects/grok-codex-plugin`, branch `main`, expected starting commit `73b244241a0c071a3b527ad35a90f5a7c93a72f6`; all commits are local; no remote, push, pull request, or publication.
-- Production bridge runs with `/opt/homebrew/bin/python3` and imports only the Python standard library.
-- Public MCP surface remains exactly `grok_review` and `grok_task`; `.mcp.json` remains `grok_review: approve` (zero host prompts) and `grok_task: prompt` (exactly one host approval before child launch).
-- ACP fully replaces the plain child. No legacy output path, output-format flag, JSON/streaming-JSON intermediate, five-header report, prose parser, compatibility layer, or fallback may remain.
-- Every call launches exactly one fresh `/Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio` child and one fresh ACP session; no bridge-managed persistent sessions.
-- Review sets child environment `GROK_SANDBOX=read-only`; task removes inherited `GROK_SANDBOX`; neither mode passes a sandbox argv flag.
-- No tool allowlists, deny flags, capability filters, web/MCP/memory/subagent disablers, or internal turn cap may be added. Grok's complete normal capabilities remain available.
-- Review roots are canonical existing directories and are rejected beneath `/Users/andrewgordon/.grok`, `/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `/private/var/folders`, or `/var/folders`.
-- Review sends no `session/prompt` until a new matching `ProfileApplied` event proves `profile=read-only`, `enforced=true`, canonical workspace, and `platform=macos/seatbelt`; missing, stale, malformed, ambiguous, or uncorrelated proof returns `ACP_SANDBOX_ERROR`.
-- Task roots are canonical, existing, clean linked worktrees and are validated again immediately before spawn; the bridge never creates, resets, cleans, stashes, deletes, or promotes worktrees.
-- Exact lifecycle constants are `DEFAULT_WALL_TIMEOUT_SEC = 240`, `CLEANUP_RESERVE_SEC = 60`, `TERMINATION_GRACE_SEC = 5`, and `MCP_TOOL_TIMEOUT_SEC = 300`, with `240 + 60 == 300`.
-- Private artifacts stay below `$HOME/Library/Application Support/grokbuild-subagent/runs`; run directories are `0700`, files are `0600`, raw ACP frames/stderr/prompts/environment/secrets never leave private artifacts.
-- Exact failure codes are `INVALID_INPUT`, `INVALID_ROOT`, `INVALID_WORKTREE`, `ARTIFACT_ERROR`, `GROK_EXEC_ERROR`, `GROK_TIMEOUT`, `GROK_CANCELLED`, `GROK_EXIT_ERROR`, `ACP_NEGOTIATION_ERROR`, `ACP_CAPABILITY_ERROR`, `ACP_PROTOCOL_ERROR`, `ACP_POLICY_ERROR`, `ACP_SANDBOX_ERROR`, and `ACP_OVERFLOW_ERROR`; `GROK_REPORT_ERROR` is removed.
-- Public results use only typed ACP completion, safe event summaries, Git-derived changed files, and safe artifact paths; status/files/tests are never inferred from agent prose.
-- `session/request_permission` is never surfaced as a user prompt. Under `--always-approve` it is a typed `ACP_POLICY_ERROR`; cancellation answers pending permission requests with ACP's cancelled outcome before local termination.
-- Child process groups are created with `start_new_session=True`; cancellation/timeout/disconnect sends one ACP cancel when possible, TERM, KILL after the five-second grace, and waits for reaping before the 300-second host deadline.
-- Recursion filtering removes only the exact server name `grokbuild-subagent` from `session/new.mcpServers`, preserves every other entry, and fails closed if initialize metadata independently advertises that exact name.
-- Evidence source for external reuse is `/private/tmp/grokbuild-subagent-sdd/acp-external-reuse-audit-sol.md`; external commit is `336d904959c191d42864c2f37fc57c534ac55573`; no external code is copied or ported.
-- Use one Luna Max writer at a time, then a fresh Sol High audit. Critical/Important findings are remediated by a fresh Luna Max writer and re-reviewed by a fresh Sol High reviewer. Do not use Terra.
-- Do not modify `/Users/andrewgordon/Documents/Local AI TPS Optimization` or create implementation files under `/Users/andrewgordon/plugins`.
-- Run plugin commands from `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent` unless a command gives an absolute path.
+## Shared file ownership
 
----
+The atomic cutover owns these paths. No worker edits a path outside this list:
 
-## Responsibility map
+~~~text
+plugins/grokbuild-subagent/bridge/acp.py
+plugins/grokbuild-subagent/bridge/sandbox_pid.py
+plugins/grokbuild-subagent/bridge/contracts.py
+plugins/grokbuild-subagent/bridge/runner.py
+plugins/grokbuild-subagent/bridge/server.py
+plugins/grokbuild-subagent/scripts/mcp_smoke.py
+plugins/grokbuild-subagent/scripts/check_plugin_policy.py
+plugins/grokbuild-subagent/README.md
+plugins/grokbuild-subagent/tests/fixtures/fake_grok_acp.py
+plugins/grokbuild-subagent/tests/test_acp.py
+plugins/grokbuild-subagent/tests/test_sandbox_pid.py
+plugins/grokbuild-subagent/tests/test_contracts.py
+plugins/grokbuild-subagent/tests/test_runner.py
+plugins/grokbuild-subagent/tests/test_server.py
+plugins/grokbuild-subagent/tests/test_docs.py
+plugins/grokbuild-subagent/tests/test_plugin_metadata.py
+plugins/grokbuild-subagent/tests/fixtures/fake_grok.py  (delete)
+~~~
 
-| File | Owner and boundary |
-|---|---|
-| `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/acp.py` | One child/session, NDJSON JSON-RPC framing, ID correlation, initialize/session/prompt, reverse requests, event projection, stop mapping, and protocol bounds. |
-| `bridge/contracts.py` | Input bounds, typed failure set, `ChangedFile`, `EventSummary`, `ACPCompletion`, `result_payload`, artifact-path validation, and safe final-message projection. |
-| `bridge/runner.py` | Root/worktree validation, version probe, private run files, Git snapshots, exact env/argv, deadlines, process-group cleanup, and ACP orchestration. |
-| `bridge/server.py` | Exactly two MCP descriptors, one active call, host cancellation/disconnect, and safe JSON-RPC result serialization. |
-| `tests/fixtures/fake_grok_acp.py` | Fake ACP agent peer with valid, reordered, reverse-request, malformed, overflow, EOF, and cancellation scenarios; no prose-report behavior. |
-| `tests/test_contracts.py` | Structured contract/failure/bounds tests and legacy-token absence assertions. |
-| `tests/test_acp.py` | Transport/correlation/state/handshake/update/policy/cancel/EOF/overflow tests. |
-| `tests/test_runner.py` | Root/worktree/artifact/lifecycle migration, env/argv, sandbox-event proof, Git-derived files, and fake-child cleanup. |
-| `tests/test_server.py` | MCP surface, cancellation/disconnect, typed result, and one-active-call behavior. |
-| `scripts/check_plugin_policy.py` | Static source scan for forbidden legacy path/restrictions and observable MCP transport metadata checks. |
-| `README.md` and `tests/test_docs.py` | ACP policy, offline/install/cachebuster/live-acceptance instructions and assertions. |
-| `docs/superpowers/specs/2026-07-10-grok-codex-plugin-repository-design.md` and `docs/superpowers/plans/2026-07-10-grokbuild-mcp-subagent-bridge.md` | Historical top notices only; bodies remain unchanged. |
+`.mcp.json`, `plugin.json`, marketplace metadata, and existing root/worktree rules remain unchanged except where tests require the ACP contract to be documented. No production code is selected from the preparatory module until the atomic cutover.
 
-The focused `acp.py` module is intentionally not split into a transport
-package, policy engine, or extension layer. The fake peer is a test fixture,
-not production code.
+## Task 1: prepare ACP modules and a fake protocol peer
 
-### Task 1: Migrate contracts to structured ACP results
+**Commit boundary:** `feat: add isolated ACP v1 transport fixtures`. The old production runtime remains selected, so the full existing suite stays buildable. This is the only preparatory boundary; it does not add a compatibility branch.
 
-**Files:**
+### 1.1 Write red tests first
 
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/contracts.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_contracts.py`
+Add `tests/test_acp.py` and `tests/test_sandbox_pid.py` with failing tests for:
 
-**Interfaces:**
+1. integer protocol version 1; rejection of string `"1"`; optional absent `agentCapabilities`; no `capabilities` alias; exact `max_turn_requests` stop reason; integer/string/null RequestId fixtures;
+2. `SessionState` legal and illegal transitions, one terminal winner, duplicate terminal frames, close idempotence, response-vs-cancel and EOF-vs-cancel races;
+3. response correlation, reverse request queueing, permission cancellation response, unknown request method-not-found, reverse ID removal, duplicate-response prevention, waiter wake, and exception-safe dispatcher;
+4. unknown notifications/update variants/optional fields/`_meta` ignored regardless of vendor prefix;
+5. chunk framing with a no-newline oversized frame, pipe fill before response, never-closing stderr, bounded transcript, and reader-thread join;
+6. exact `session/cancel` notification with no ID, before/after prompt-response cancellation, disconnect, exactly-once behavior, and no TERM before protocol grace;
+7. sandbox ABI gate, return semantics, full identity, two consecutive polls, final pre-prompt poll, missing sentinel, stale/reused PID, identity race, invalid `EINVAL`, writable exception root, task unsandboxed control, and host Seatbelt contamination;
+8. raw-byte Git snapshots/deltas for staged, unstaged, untracked, deleted, rename, copy, conflict, quoted, non-UTF8, and preexisting changes;
+9. fixed public labels, `agent_message` projection, artifact signature `Mapping[str, str] | None`, and secret/control/oversize sanitization across final text, paths, errors, and artifacts.
 
-- `parse_tool_input(value: object) -> ToolInput` remains the exact public input validator.
-- Add `ChangedFile(path: str, kind: Literal["added", "modified", "deleted", "renamed", "untracked"])`.
-- Add `EventSummary(kind: Literal["agent_message", "tool_call", "tool_update", "plan"], status: Literal["pending", "in_progress", "completed", "failed", "unknown"], title: str)`.
-- Add `ACPCompletion(completion: Literal["completed"], stop_reason: Literal["end_turn"], final_message: str | None, event_summaries: tuple[EventSummary, ...], changed_files: tuple[ChangedFile, ...])`.
-- Replace `Report` with `ACPCompletion`; remove `REPORT_STATUSES`, `REPORT_HEADERS`, `build_prompt`, `_header_value`, and `parse_report`.
-- `result_payload(outcome: Literal["ok", "error"], code: str | None, result: ACPCompletion | None, artifacts: Mapping[str, object] | None) -> dict[str, object]` enforces success/error invariants.
-- Add `safe_final_message(text: str) -> str | None` and `parse_git_status(raw: bytes) -> tuple[ChangedFile, ...]`; both fail with `ACP_OVERFLOW_ERROR` on their exact bounds.
+Run the focused red command from the plugin directory:
 
-- [ ] **Step 1: Write the failing contract tests.** Replace report fixtures with this complete shape and absence checks:
+~~~text
+/opt/homebrew/bin/python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
+~~~
 
-```python
-import inspect
-import unittest
+Required red result: the new assertions fail because the modules do not yet exist; no old test is permitted to fail. Record this output in the private task evidence, then implement the minimum isolated modules.
 
-from bridge import contracts
+### 1.2 Implement the isolated typed core
 
+The following code is the required shape; names and constants are not negotiable:
 
-class StructuredContractTests(unittest.TestCase):
-    def test_failure_codes_and_legacy_symbols(self) -> None:
-        expected = {
-            "INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE", "ARTIFACT_ERROR",
-            "GROK_EXEC_ERROR", "GROK_TIMEOUT", "GROK_CANCELLED", "GROK_EXIT_ERROR",
-            "ACP_NEGOTIATION_ERROR", "ACP_CAPABILITY_ERROR", "ACP_PROTOCOL_ERROR",
-            "ACP_POLICY_ERROR", "ACP_SANDBOX_ERROR", "ACP_OVERFLOW_ERROR",
-        }
-        self.assertEqual(contracts.FAILURE_CODES, frozenset(expected))
-        source = inspect.getsource(contracts)
-        for forbidden in ("GROK_REPORT_ERROR", "parse_report", "build_prompt", "REPORT_HEADERS", "STATUS: DONE"):
-            self.assertNotIn(forbidden, source)
+~~~python
+from dataclasses import dataclass
+from enum import Enum
+from threading import Condition, Lock
+from typing import Literal, Mapping
 
-    def test_success_payload_has_only_structured_fields(self) -> None:
-        result = contracts.ACPCompletion(
-            completion="completed",
-            stop_reason="end_turn",
-            final_message="done",
-            event_summaries=(contracts.EventSummary("tool_call", "completed", "Read file"),),
-            changed_files=(contracts.ChangedFile("src/a.py", "modified"),),
-        )
-        payload = contracts.result_payload("ok", None, result, {"run_dir": "/private/run"})
-        self.assertEqual(payload["outcome"], "ok")
-        self.assertIsNone(payload["code"])
-        self.assertEqual(payload["result"]["stop_reason"], "end_turn")
-        self.assertEqual(payload["result"]["changed_files"][0]["path"], "src/a.py")
-        self.assertNotIn("report", payload)
+class SessionState(Enum):
+    NEW = "NEW"
+    SPAWNED = "SPAWNED"
+    INITIALIZING = "INITIALIZING"
+    INITIALIZED = "INITIALIZED"
+    SESSION_CREATING = "SESSION_CREATING"
+    SESSION_READY = "SESSION_READY"
+    PROMPTING = "PROMPTING"
+    COMPLETING = "COMPLETING"
+    CANCELLING = "CANCELLING"
+    CLOSING = "CLOSING"
+    CLOSED = "CLOSED"
+    FAILED = "FAILED"
 
-    def test_errors_have_no_result_and_pre_run_errors_have_no_artifacts(self) -> None:
-        self.assertEqual(
-            contracts.result_payload("error", "ACP_PROTOCOL_ERROR", None, {"run_dir": "/private/run"})["result"],
-            None,
-        )
-        self.assertRaises(
-            contracts.BridgeFailure,
-            contracts.result_payload,
-            "error", "INVALID_ROOT", None, {"run_dir": "/private/run"},
-        )
+LEGAL = {
+    SessionState.NEW: {SessionState.SPAWNED},
+    SessionState.SPAWNED: {SessionState.INITIALIZING, SessionState.CANCELLING, SessionState.CLOSING, SessionState.FAILED},
+    SessionState.INITIALIZING: {SessionState.INITIALIZED, SessionState.CANCELLING, SessionState.FAILED},
+    SessionState.INITIALIZED: {SessionState.SESSION_CREATING, SessionState.CANCELLING, SessionState.FAILED},
+    SessionState.SESSION_CREATING: {SessionState.SESSION_READY, SessionState.CANCELLING, SessionState.FAILED},
+    SessionState.SESSION_READY: {SessionState.PROMPTING, SessionState.CANCELLING, SessionState.CLOSING, SessionState.FAILED},
+    SessionState.PROMPTING: {SessionState.COMPLETING, SessionState.CANCELLING, SessionState.FAILED},
+    SessionState.COMPLETING: {SessionState.CLOSING, SessionState.CANCELLING, SessionState.FAILED},
+    SessionState.CANCELLING: {SessionState.CLOSING, SessionState.FAILED},
+    SessionState.FAILED: {SessionState.CLOSING},
+    SessionState.CLOSING: {SessionState.CLOSED},
+    SessionState.CLOSED: set(),
+}
 
-    def test_safe_message_rejects_secret_markers_and_bounds(self) -> None:
-        self.assertEqual(contracts.safe_final_message("Authorization: Bearer secret"), None)
-        with self.assertRaises(contracts.BridgeFailure) as raised:
-            contracts.safe_final_message("x" * (contracts.MAX_FINAL_MESSAGE_CHARS + 1))
-        self.assertEqual(raised.exception.code, "ACP_OVERFLOW_ERROR")
+class LockedState:
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.condition = Condition(self.lock)
+        self.state = SessionState.NEW
+        self.terminal_winner: str | None = None
 
-    def test_git_status_parser_maps_only_relative_paths(self) -> None:
-        raw = b" M src/a.py\0A  src/b.py\0?? new.txt\0 D old.txt\0"
-        files = contracts.parse_git_status(raw)
-        self.assertEqual(
-            files,
-            (
-                contracts.ChangedFile("src/a.py", "modified"),
-                contracts.ChangedFile("src/b.py", "added"),
-                contracts.ChangedFile("new.txt", "untracked"),
-                contracts.ChangedFile("old.txt", "deleted"),
-            ),
-        )
+    def transition(self, new_state: SessionState) -> None:
+        with self.condition:
+            if new_state not in LEGAL[self.state]:
+                raise RuntimeError("ACP_PROTOCOL_ERROR")
+            self.state = new_state
+            self.condition.notify_all()
 
+    def try_win_terminal(self, winner: Literal["completed", "cancelled", "failed", "timeout"]) -> bool:
+        with self.condition:
+            if self.terminal_winner is not None:
+                return False
+            self.terminal_winner = winner
+            self.condition.notify_all()
+            return True
+~~~
 
-if __name__ == "__main__":
-    unittest.main()
-```
+`acp.py` adds a bounded NDJSON reader using `os.read(fd, 8192)`, a response map keyed by outgoing integer IDs, a reverse map keyed by legal non-null integer/string IDs, a bounded notification/reverse queue, one writer lock, and a dispatcher whose callback boundary catches every exception. `sandbox_pid.py` is still isolated from production selection and exposes the exact ABI constants and identity dataclass described in the design.
 
-- [ ] **Step 2: Run the focused tests and record the expected failure.**
+`CancellationToken` is implemented here as a lock, flag, and callback list. Its `cancel()` method never calls `kill`, `terminate`, `send_signal`, or process-group code. The process owner will attach those behaviors in Task 2.
+
+### 1.3 Fake peer and focused green run
+
+`tests/fixtures/fake_grok_acp.py` speaks only ACP NDJSON. It supports initialize, session/new, session/prompt, session/cancel, `session/update`, reverse permission, unknown request, malformed frame, oversized frame, EOF, stderr-fill, never-close, and configurable response/cancel races. It never emits a legacy report or output-format mode.
 
 Run:
 
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_contracts
-```
+~~~text
+/opt/homebrew/bin/python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
+/opt/homebrew/bin/python3 -m unittest discover -s tests -v
+~~~
 
-Expected: FAIL because `ACPCompletion`, `ChangedFile`, `EventSummary`, and
-`safe_final_message` do not yet exist and the old report contract is still
-present.
+Required green result: both commands exit 0; the full discovery run reports the existing baseline 82/82 plus the new isolated tests. Run `git diff --check` and commit only these preparatory ACP modules/tests.
 
-- [ ] **Step 3: Implement the minimal structured contracts.** Replace the report section of `contracts.py` with this complete implementation shape:
+## Task 2: one atomic ACP cutover
 
-```python
-MAX_FRAME_BYTES = 262144
-MAX_TRANSCRIPT_BYTES = 1048576
-MAX_FINAL_MESSAGE_CHARS = 8192
-MAX_EVENT_TITLE_CHARS = 256
-MAX_EVENT_SUMMARIES = 128
-MAX_CHANGED_FILES = 1024
-MAX_CHANGED_PATH_CHARS = 4096
+**Commit boundary:** `feat: replace Grok child bridge with ACP v1`. No intermediate production selection exists. The commit is accepted only when contracts, runner, server, smoke, policy, fixture, tests, README, and old-path deletion are all present and the complete suite is green.
 
-FAILURE_CODES = frozenset({
-    "INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE", "ARTIFACT_ERROR",
-    "GROK_EXEC_ERROR", "GROK_TIMEOUT", "GROK_CANCELLED", "GROK_EXIT_ERROR",
-    "ACP_NEGOTIATION_ERROR", "ACP_CAPABILITY_ERROR", "ACP_PROTOCOL_ERROR",
-    "ACP_POLICY_ERROR", "ACP_SANDBOX_ERROR", "ACP_OVERFLOW_ERROR",
-})
+### 2.1 Contracts and safe projection
 
+Replace the old contract with these dataclasses and exact bounds:
+
+~~~python
 @dataclass(frozen=True)
 class ChangedFile:
     path: str
@@ -183,7 +166,7 @@ class ChangedFile:
 class EventSummary:
     kind: Literal["agent_message", "tool_call", "tool_update", "plan"]
     status: Literal["pending", "in_progress", "completed", "failed", "unknown"]
-    title: str
+    label: Literal["agent message", "tool call", "tool update", "plan"]
 
 @dataclass(frozen=True)
 class ACPCompletion:
@@ -193,1257 +176,173 @@ class ACPCompletion:
     event_summaries: tuple[EventSummary, ...]
     changed_files: tuple[ChangedFile, ...]
 
-def safe_final_message(text: str) -> str | None:
-    if not isinstance(text, str):
-        raise BridgeFailure("ACP_PROTOCOL_ERROR", "final message is not text")
-    if len(text) > MAX_FINAL_MESSAGE_CHARS:
-        raise BridgeFailure("ACP_OVERFLOW_ERROR", "final message exceeds bound")
-    if any(ord(char) < 32 and char not in "\n\t" for char in text):
-        raise BridgeFailure("ACP_PROTOCOL_ERROR", "final message contains a control character")
-    lowered = text.lower()
-    markers = ("authorization:", "bearer ", "api_key=", "api-key=", "xai-", "sk-", "begin private key")
-    return None if any(marker in lowered for marker in markers) else text
-
-def parse_git_status(raw: bytes) -> tuple[ChangedFile, ...]:
-    if not isinstance(raw, bytes) or len(raw) > MAX_TRANSCRIPT_BYTES:
-        raise BridgeFailure("ACP_OVERFLOW_ERROR", "git status exceeds bound")
-    fields = raw.split(b"\0")
-    result: list[ChangedFile] = []
-    seen: set[str] = set()
-    index = 0
-    while index < len(fields):
-        field = fields[index]
-        if not field:
-            index += 1
-            continue
-        if len(field) < 4 or field[2:3] != b" ":
-            raise BridgeFailure("ACP_PROTOCOL_ERROR", "invalid porcelain status record")
-        xy = field[:2].decode("ascii", "strict")
-        path = field[3:].decode("utf-8", "strict")
-        if "R" in xy:
-            index += 1
-            if index >= len(fields) or not fields[index]:
-                raise BridgeFailure("ACP_PROTOCOL_ERROR", "rename record has no destination")
-            path = fields[index].decode("utf-8", "strict")
-        if not path or path.startswith("/") or "\x00" in path or len(path) > MAX_CHANGED_PATH_CHARS:
-            raise BridgeFailure("ACP_PROTOCOL_ERROR", "invalid changed path")
-        if path in seen:
-            raise BridgeFailure("ACP_PROTOCOL_ERROR", "duplicate changed path")
-        seen.add(path)
-        if len(result) >= MAX_CHANGED_FILES:
-            raise BridgeFailure("ACP_OVERFLOW_ERROR", "changed-file count exceeds bound")
-        if "?" in xy:
-            kind = "untracked"
-        elif "D" in xy:
-            kind = "deleted"
-        elif "A" in xy:
-            kind = "added"
-        elif "R" in xy:
-            kind = "renamed"
-        else:
-            kind = "modified"
-        result.append(ChangedFile(path, kind))
-        index += 1
-    return tuple(result)
-```
-
-The implementation must also retain the existing exact input and artifact
-path validators, update imports to `typing.Literal`, and serialize only the
-fields named in `ACPCompletion`.
-
-- [ ] **Step 4: Run focused and static checks.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_contracts
-/opt/homebrew/bin/python3 - <<'PY'
-from pathlib import Path
-source = Path("bridge/contracts.py").read_text(encoding="utf-8")
-for token in ("GROK_REPORT_ERROR", "parse_report", "build_prompt", "REPORT_HEADERS", "STATUS: DONE"):
-    assert token not in source, token
-print("contract legacy scan: PASS")
-PY
-```
-
-Expected: all contract tests pass and the scan prints
-`contract legacy scan: PASS`.
-
-- [ ] **Step 5: Commit the contract migration.**
-
-```text
-git add bridge/contracts.py tests/test_contracts.py
-git commit -m "refactor: replace report contract with ACP result"
-```
-
-Expected: one local commit and a clean worktree for the files owned by this
-task. Report `STATUS`, `FILES_CHANGED`, `TESTS_RUN`, `RESULT`, `CONCERNS`, and
-`COMMIT` to the coordinator, then wait for a fresh Sol High review.
-
-### Task 2: Add the fake ACP peer and bounded JSON-RPC transport
-
-**Files:**
-
-- Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/acp.py`
-- Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/fixtures/fake_grok_acp.py`
-- Create: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_acp.py`
-
-**Interfaces:**
-
-- `ACPTransport(process: subprocess.Popen[bytes], transcript: Callable[[bytes], None], deadline: float)` owns one reader thread, one writer lock, monotonic request IDs, and pending response queues.
-- `ACPTransport.request(method: str, params: Mapping[str, object]) -> Mapping[str, object]` sends one bounded JSON-RPC request and waits for its correlated response.
-- `ACPTransport.cancel_pending_permissions() -> None` answers each pending `session/request_permission` with `{"outcome":{"outcome":"cancelled"}}`.
-- `ACPTransport.close() -> None` closes stdin, joins the reader, and leaves no pending request.
-- `sanitize_mcp_servers(entries: Sequence[Mapping[str, object]]) -> tuple[dict[str, object], ...]` removes only exact self name and preserves all other entries.
-
-- [ ] **Step 1: Write the failing transport tests.**
-
-```python
-import json
-import subprocess
-import sys
-import time
-import unittest
-from pathlib import Path
-
-from bridge.acp import ACPTransport, sanitize_mcp_servers
-from bridge.contracts import BridgeFailure
-
-FIXTURE = Path(__file__).parent / "fixtures" / "fake_grok_acp.py"
-
-
-class TransportTests(unittest.TestCase):
-    def spawn(self, mode: str = "echo") -> subprocess.Popen[bytes]:
-        return subprocess.Popen(
-            [sys.executable, str(FIXTURE), mode],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-
-    def test_ids_are_correlated_when_notifications_precede_response(self) -> None:
-        process = self.spawn("echo")
-        transport = ACPTransport(process, lambda frame: None, time.monotonic() + 5.0)
-        try:
-            response = transport.request("test/echo", {"value": "ok"})
-            self.assertEqual(response["value"], "ok")
-            self.assertEqual(transport.request_count, 1)
-        finally:
-            transport.close()
-            process.wait(timeout=2.0)
-
-    def test_unknown_response_id_is_protocol_failure(self) -> None:
-        process = self.spawn("unknown-id")
-        transport = ACPTransport(process, lambda frame: None, time.monotonic() + 5.0)
-        with self.assertRaises(BridgeFailure) as raised:
-            transport.request("test/echo", {"value": "bad"})
-        self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
-        transport.close()
-        process.wait(timeout=2.0)
-
-    def test_exact_self_filter_preserves_other_servers(self) -> None:
-        entries = (
-            {"name": "grokbuild-subagent", "command": "self"},
-            {"name": "filesystem", "command": "fs", "args": ["--safe"]},
-            {"name": "grokbuild-subagent-copy", "command": "copy"},
-        )
-        self.assertEqual(
-            sanitize_mcp_servers(entries),
-            (entries[1], entries[2]),
-        )
-
-
-if __name__ == "__main__":
-    unittest.main()
-```
-
-- [ ] **Step 2: Run the focused tests and observe the expected failure.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp.TransportTests
-```
-
-Expected: FAIL with `ModuleNotFoundError: No module named 'bridge.acp'`.
-
-- [ ] **Step 3: Implement the fake peer with complete mode handling.** The fixture must be executable as a child and must support these modes: `echo`, `unknown-id`, `initialize`, `updates`, `permission`, `cancel`, `malformed`, `overflow`, `eof`, and `exit-nonzero`. Its transport loop is:
-
-```python
-#!/usr/bin/env python3
-import json
-import sys
-
-
-def send(value: object) -> None:
-    sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
-
-
-def main() -> int:
-    mode = sys.argv[1]
-    for line in sys.stdin:
-        if mode == "malformed":
-            sys.stdout.write("not-json\n")
-            sys.stdout.flush()
-            return 0
-        request = json.loads(line)
-        request_id = request.get("id")
-        if mode == "unknown-id":
-            send({"jsonrpc": "2.0", "id": 999, "result": {"value": "wrong"}})
-            return 0
-        if mode == "overflow":
-            send({"jsonrpc": "2.0", "id": request_id, "result": {"value": "x" * 300000}})
-            return 0
-        if mode == "permission":
-            send({"jsonrpc": "2.0", "id": 88, "method": "session/request_permission", "params": {"sessionId": "s", "toolCall": {"toolCallId": "t"}, "options": []}})
-            continue
-        if mode == "eof":
-            return 0
-        if mode == "exit-nonzero":
-            return 7
-        send({"jsonrpc": "2.0", "method": "test/notification", "params": {"seen": True}})
-        send({"jsonrpc": "2.0", "id": request_id, "result": {"value": request.get("params", {}).get("value", "ok")}})
-        if mode == "cancel":
-            return 0
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-```
-
-- [ ] **Step 4: Implement bounded framing and correlation in `bridge/acp.py`.**
-
-```python
-class BoundedTranscript:
-    def __init__(self, write_frame: Callable[[bytes], None]) -> None:
-        self._write_frame = write_frame
-        self.total_bytes = 0
-        self.lock = threading.Lock()
-
-    def append(self, frame: bytes) -> None:
-        if len(frame) > MAX_FRAME_BYTES:
-            raise BridgeFailure("ACP_OVERFLOW_ERROR", "ACP frame exceeds bound")
-        with self.lock:
-            if self.total_bytes + len(frame) > MAX_TRANSCRIPT_BYTES:
-                raise BridgeFailure("ACP_OVERFLOW_ERROR", "ACP transcript exceeds bound")
-            self.total_bytes += len(frame)
-            self._write_frame(frame)
-
-
-class ACPTransport:
-    def __init__(self, process: subprocess.Popen[bytes], transcript: Callable[[bytes], None], deadline: float) -> None:
-        self.process = process
-        self.transcript = transcript
-        self.deadline = deadline
-        self.next_id = 1
-        self.request_count = 0
-        self.pending: dict[int, queue.Queue[object]] = {}
-        self.pending_methods: dict[int, str] = {}
-        self.reverse_pending: set[int] = set()
-        self.lock = threading.Lock()
-        self.write_lock = threading.Lock()
-        self.closed = threading.Event()
-        self.on_reverse_message: Callable[[Mapping[str, object]], None] = lambda message: None
-        self.reader = threading.Thread(target=self._read_loop, name="grok-acp-reader", daemon=True)
-        self.reader.start()
-
-    def request(self, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
-        with self.lock:
-            request_id = self.next_id
-            self.next_id += 1
-            reply: queue.Queue[object] = queue.Queue(maxsize=1)
-            self.pending[request_id] = reply
-            self.pending_methods[request_id] = method
-        message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params)}
-        self._send(message)
-        self.request_count += 1
-        remaining = max(0.0, self.deadline - time.monotonic())
-        try:
-            value = reply.get(timeout=remaining)
-        except queue.Empty as exc:
-            raise BridgeFailure("GROK_TIMEOUT", "ACP response deadline expired") from exc
-        if isinstance(value, BridgeFailure):
-            raise value
-        if not isinstance(value, Mapping):
-            raise BridgeFailure("ACP_PROTOCOL_ERROR", "ACP response is not an object")
-        return value
-
-    def _send(self, value: Mapping[str, object]) -> None:
-        encoded = (json.dumps(value, separators=(",", ":")) + "\n").encode("utf-8")
-        if len(encoded) > MAX_FRAME_BYTES:
-            raise BridgeFailure("ACP_OVERFLOW_ERROR", "outgoing ACP frame exceeds bound")
-        with self.write_lock:
-            if self.process.stdin is None:
-                raise BridgeFailure("ACP_PROTOCOL_ERROR", "ACP stdin is closed")
-            self.process.stdin.write(encoded)
-            self.process.stdin.flush()
-
-    def _read_loop(self) -> None:
-        assert self.process.stdout is not None
-        for raw_line in iter(self.process.stdout.readline, b""):
-            if len(raw_line) > MAX_FRAME_BYTES:
-                self._fail_all(BridgeFailure("ACP_OVERFLOW_ERROR", "incoming ACP frame exceeds bound"))
-                return
-            try:
-                self.transcript(raw_line)
-            except BridgeFailure as failure:
-                self._fail_all(failure)
-                return
-            try:
-                message = json.loads(raw_line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._fail_all(BridgeFailure("ACP_PROTOCOL_ERROR", "invalid ACP JSON frame"))
-                return
-            self._dispatch(message)
-        if not self.closed.is_set():
-            self._fail_all(BridgeFailure("ACP_PROTOCOL_ERROR", "ACP peer reached EOF"))
-
-    def _dispatch(self, message: object) -> None:
-        if not isinstance(message, Mapping) or message.get("jsonrpc") != "2.0":
-            self._fail_all(BridgeFailure("ACP_PROTOCOL_ERROR", "invalid JSON-RPC message"))
-            return
-        if "id" in message and ("result" in message or "error" in message):
-            request_id = message["id"]
-            with self.lock:
-                reply = self.pending.pop(request_id, None) if isinstance(request_id, int) else None
-                self.pending_methods.pop(request_id, None) if isinstance(request_id, int) else None
-            if reply is None:
-                self._fail_all(BridgeFailure("ACP_PROTOCOL_ERROR", "unknown or duplicate response id"))
-                return
-            if "error" in message:
-                reply.put(BridgeFailure("ACP_PROTOCOL_ERROR", "ACP peer returned an error"))
-            else:
-                reply.put(message.get("result"))
-            return
-        if isinstance(message.get("method"), str):
-            if isinstance(message.get("id"), int):
-                with self.lock:
-                    self.reverse_pending.add(message["id"])
-            self.on_reverse_message(message)
-            return
-        self._fail_all(BridgeFailure("ACP_PROTOCOL_ERROR", "unclassified JSON-RPC message"))
-
-    def _fail_all(self, failure: BridgeFailure) -> None:
-        with self.lock:
-            replies = tuple(self.pending.values())
-            self.pending.clear()
-            self.pending_methods.clear()
-        for reply in replies:
-            reply.put(failure)
-
-    def cancel_pending_permissions(self) -> None:
-        for request_id in tuple(self.reverse_pending):
-            self._send({"jsonrpc": "2.0", "id": request_id, "result": {"outcome": {"outcome": "cancelled"}}})
-            with self.lock:
-                self.reverse_pending.discard(request_id)
-
-    def finish_reverse_request(self, request_id: int) -> None:
-        with self.lock:
-            self.reverse_pending.discard(request_id)
-
-    def close(self) -> None:
-        self.closed.set()
-        if self.process.stdin is not None:
-            self.process.stdin.close()
-        self.reader.join(timeout=1.0)
-        self._fail_all(BridgeFailure("ACP_PROTOCOL_ERROR", "ACP transport closed"))
-```
-
-`on_reverse_message` is assigned by `ACPClient` in Task 3. The worker must
-ensure all exceptions from the reader are delivered to pending requests and
-never leak raw frame text in a public exception.
-
-- [ ] **Step 5: Run transport tests and commit.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp.TransportTests
-git add bridge/acp.py tests/fixtures/fake_grok_acp.py tests/test_acp.py
-git commit -m "test: add bounded ACP transport fixture"
-```
-
-Expected: all transport tests pass, no fake child remains, and one local
-commit is created. Obtain the fresh Sol High review before Task 3.
-
-### Task 3: Implement initialize/session flow and event projection
-
-**Files:**
-
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/acp.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/fixtures/fake_grok_acp.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_acp.py`
-
-**Interfaces:**
-
-- `ACPClient(process, root, mode, deadline, transcript) -> None`.
-- `ACPClient.run(prompt: str, mcp_servers: Sequence[Mapping[str, object]]) -> ACPCompletion`.
-- `ACPClient.cancel() -> None` and `ACPClient.close() -> None` are idempotent.
-- `project_update(update: Mapping[str, object]) -> None` records bounded safe summaries and private message chunks.
-- `map_stop_reason(value: object, cancelled: bool) -> tuple[str, str | None]` returns completion/code mapping.
-
-- [ ] **Step 1: Add failing handshake/projection tests.**
-
-```python
-class SessionFlowTests(unittest.TestCase):
-    def test_initialize_session_prompt_and_updates(self) -> None:
-        process = self.spawn("updates")
-        client = ACPClient(process, Path("/repo"), "task", time.monotonic() + 5.0, lambda frame: None)
-        completion = client.run("inspect and verify", ())
-        self.assertEqual(completion.completion, "completed")
-        self.assertEqual(completion.stop_reason, "end_turn")
-        self.assertEqual(completion.final_message, "verified")
-        self.assertEqual(completion.event_summaries[0].kind, "tool_call")
-        client.close()
-        process.wait(timeout=2.0)
-
-    def test_wrong_protocol_version_is_negotiation_error_before_prompt(self) -> None:
-        process = self.spawn("bad-version")
-        client = ACPClient(process, Path("/repo"), "task", time.monotonic() + 5.0, lambda frame: None)
-        with self.assertRaises(BridgeFailure) as raised:
-            client.run("prompt", ())
-        self.assertEqual(raised.exception.code, "ACP_NEGOTIATION_ERROR")
-        self.assertEqual(process.wait(timeout=2.0), 0)
-
-    def test_permission_request_is_policy_failure_without_inner_prompt(self) -> None:
-        process = self.spawn("permission")
-        client = ACPClient(process, Path("/repo"), "task", time.monotonic() + 5.0, lambda frame: None)
-        with self.assertRaises(BridgeFailure) as raised:
-            client.run("prompt", ())
-        self.assertEqual(raised.exception.code, "ACP_POLICY_ERROR")
-        client.close()
-        process.wait(timeout=2.0)
-```
-
-- [ ] **Step 2: Run and observe failure.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp.SessionFlowTests
-```
-
-Expected: FAIL because `ACPClient`, `project_update`, and stop mapping are not
-implemented and the fixture does not yet emit lifecycle frames.
-
-- [ ] **Step 3: Extend the fake peer with exact ACP lifecycle frames.** For `updates`, respond to `initialize` with protocol `1`, capabilities mapping, and `_meta.mcpServers`; respond to `session/new` with `sessionId`; on `session/prompt`, emit one `session/update` tool call, one `agent_message_chunk` with `verified`, and a prompt result with `stopReason: end_turn`. For `bad-version`, return protocol `99`. For `permission`, send `session/request_permission` while prompt is pending and record the client's cancelled response in a file passed by `FAKE_ACP_RECORD`.
-
-- [ ] **Step 4: Implement session state and projection.** Use these concrete methods inside `ACPClient`:
-
-```python
-def __init__(self, process: subprocess.Popen[bytes], root: Path, mode: str, deadline: float, transcript: Callable[[bytes], None]) -> None:
-    self.root = root
-    self.mode = mode
-    self.deadline = deadline
-    self.session_id: str | None = None
-    self.cancel_requested = False
-    self.message_chunks: list[str] = []
-    self.event_summaries: list[EventSummary] = []
-    self.transport = ACPTransport(process, transcript, deadline)
-    self.transport.on_reverse_message = self._on_reverse_message
-
-def run(self, prompt: str, mcp_servers: Sequence[Mapping[str, object]]) -> ACPCompletion:
-    self._state = "INITIALIZING"
-    initialized = self.transport.request("initialize", {
-        "protocolVersion": 1,
-        "clientCapabilities": {},
-        "clientInfo": {"name": "grokbuild-subagent", "version": "1"},
-    })
-    protocol_version = initialized.get("protocolVersion")
-    if protocol_version not in (1, "1"):
-        raise BridgeFailure("ACP_NEGOTIATION_ERROR", "unsupported ACP protocol version")
-    capabilities = initialized.get("agentCapabilities")
-    if not isinstance(capabilities, Mapping):
-        capabilities = initialized.get("capabilities")
-    if not isinstance(capabilities, Mapping):
-        raise BridgeFailure("ACP_CAPABILITY_ERROR", "agent capabilities are missing")
-    check_discovered_self(initialized)
-    self._state = "SESSION_CREATING"
-    session = self.transport.request("session/new", {
-        "cwd": str(self.root),
-        "mcpServers": [dict(entry) for entry in sanitize_mcp_servers(mcp_servers)],
-    })
-    session_id = session.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        raise BridgeFailure("ACP_CAPABILITY_ERROR", "session/new returned no session id")
-    self.session_id = session_id
-    self._state = "PROMPTING"
-    prompt_result = self.transport.request("session/prompt", {
-        "sessionId": session_id,
-        "prompt": [{"type": "text", "text": prompt}],
-    })
-    reason = prompt_result.get("stopReason")
-    completion, code = map_stop_reason(reason, self.cancel_requested)
-    if code is not None:
-        raise BridgeFailure(code, "ACP prompt did not complete")
-    if completion != "completed":
-        raise BridgeFailure("ACP_PROTOCOL_ERROR", "unexpected completion state")
-    return ACPCompletion(
-        completion="completed",
-        stop_reason="end_turn",
-        final_message=safe_final_message("".join(self.message_chunks)),
-        event_summaries=tuple(self.event_summaries),
-        changed_files=(),
-    )
-
-def _on_reverse_message(self, message: Mapping[str, object]) -> None:
-    method = message.get("method")
-    if method == "session/update":
-        params = message.get("params")
-        if not isinstance(params, Mapping) or params.get("sessionId") != self.session_id:
-            raise BridgeFailure("ACP_PROTOCOL_ERROR", "session/update session id mismatch")
-        update = params.get("update")
-        if not isinstance(update, Mapping):
-            raise BridgeFailure("ACP_PROTOCOL_ERROR", "session/update has no object")
-        self.project_update(update)
-        return
-    if method == "session/request_permission":
-        request_id = message.get("id")
-        if isinstance(request_id, int):
-            self.transport._send({"jsonrpc": "2.0", "id": request_id, "result": {"outcome": {"outcome": "cancelled"}}})
-            self.transport.finish_reverse_request(request_id)
-        self.cancel_requested = True
-        raise BridgeFailure("ACP_POLICY_ERROR", "unexpected inner permission request")
-    if isinstance(method, str) and method.startswith("x.ai/") and "id" not in message:
-        return
-    if "id" in message:
-        request_id = message["id"]
-        self.transport._send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}})
-    raise BridgeFailure("ACP_PROTOCOL_ERROR", "unsupported ACP reverse request")
-
-def project_update(self, update: Mapping[str, object]) -> None:
-    name = update.get("sessionUpdate")
-    if not isinstance(name, str):
-        raise BridgeFailure("ACP_PROTOCOL_ERROR", "session update name is missing")
-    if name == "agent_message_chunk":
-        content = update.get("content")
-        if isinstance(content, Mapping) and isinstance(content.get("text"), str):
-            next_size = sum(len(chunk) for chunk in self.message_chunks) + len(content["text"])
-            if next_size > MAX_FINAL_MESSAGE_CHARS:
-                raise BridgeFailure("ACP_OVERFLOW_ERROR", "final message exceeds bound")
-            self.message_chunks.append(content["text"])
-        return
-    if name == "agent_thought_chunk":
-        return
-    if name in {"tool_call", "tool_call_update", "plan"}:
-        title = update.get("title") if isinstance(update.get("title"), str) else ""
-        status = update.get("status") if update.get("status") in {"pending", "in_progress", "completed", "failed", "unknown"} else "unknown"
-        if len(title) > MAX_EVENT_TITLE_CHARS or len(self.event_summaries) >= MAX_EVENT_SUMMARIES:
-            raise BridgeFailure("ACP_OVERFLOW_ERROR", "event summary bound exceeded")
-        kind = "tool_call" if name == "tool_call" else "tool_update" if name == "tool_call_update" else "plan"
-        self.event_summaries.append(EventSummary(kind, status, title))
-        return
-
-def map_stop_reason(value: object, cancelled: bool) -> tuple[str, str | None]:
-    if value == "end_turn":
-        return "completed", None
-    if value == "cancelled":
-        return "cancelled", "GROK_CANCELLED" if cancelled else "ACP_PROTOCOL_ERROR"
-    if value in {"max_tokens", "max_turns", "refusal"}:
-        return "incomplete", "ACP_POLICY_ERROR"
-    return "unknown", "ACP_PROTOCOL_ERROR"
-```
-
-The actual implementation wires `transport.on_reverse_message` to
-`_on_reverse_message`, serializes unknown extension notifications privately,
-and uses a lock to ensure a prompt response and cancellation produce one
-terminal decision.
-
-- [ ] **Step 5: Run ACP tests and commit.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp
-git add bridge/acp.py tests/fixtures/fake_grok_acp.py tests/test_acp.py
-git commit -m "feat: implement ACP session flow and event projection"
-```
-
-Expected: all ACP tests pass, including reverse request handling and no raw
-frame in raised messages. Obtain a fresh Sol High review.
-
-### Task 4: Add review sandbox proof, task launch policy, and recursion checks
-
-**Files:**
-
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/acp.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/runner.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_acp.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_runner.py`
-
-**Interfaces:**
-
-- `child_launch(mode: Literal["review", "task"]) -> tuple[list[str], dict[str, str]]` returns the exact command/env contract.
-- `reject_writable_review_root(root: Path) -> None` raises `ACP_SANDBOX_ERROR` for every writable exception.
-- `SandboxProof(event_path: Path, lock_file: IO[str], root: Path, launch_time: datetime, offset: int)` and `wait_for_profile_applied(proof: SandboxProof, deadline: float) -> None` implement fail-closed event proof.
-- `check_discovered_self(initialize_result: Mapping[str, object]) -> None` raises `ACP_POLICY_ERROR` only for exact self name.
-
-- [ ] **Step 1: Write failing policy tests.**
-
-```python
-import io
-from datetime import datetime, timezone
-
-class LaunchPolicyTests(unittest.TestCase):
-    def test_review_and_task_environment_contract(self) -> None:
-        review_argv, review_env = runner.child_launch("review")
-        task_argv, task_env = runner.child_launch("task")
-        self.assertEqual(review_argv, ["/Users/andrewgordon/.grok/bin/grok", "agent", "--no-leader", "--always-approve", "stdio"])
-        self.assertEqual(task_argv, review_argv)
-        self.assertEqual(review_env["GROK_SANDBOX"], "read-only")
-        self.assertNotIn("GROK_SANDBOX", task_env)
-        for argv in (review_argv, task_argv):
-            self.assertFalse(any(arg.startswith("--output-format") for arg in argv))
-            self.assertNotIn("--sandbox", argv)
-
-    def test_every_writable_review_exception_is_rejected(self) -> None:
-        roots = [Path.home() / ".grok", Path("/tmp"), Path("/var/tmp"), Path("/private/tmp"), Path("/private/var/tmp"), Path("/private/var/folders"), Path("/var/folders")]
-        for root in roots:
-            with self.subTest(root=root):
-                with self.assertRaises(BridgeFailure) as raised:
-                    runner.reject_writable_review_root(root / "fixture")
-                self.assertEqual(raised.exception.code, "ACP_SANDBOX_ERROR")
-
-    def test_profile_event_must_match_new_offset_workspace_and_enforcement(self) -> None:
-        proof = acp.SandboxProof(Path("/sandbox-events.jsonl"), io.StringIO(), Path("/non-temp/review"), datetime.now(timezone.utc), 100)
-        event = {"event_type": "ProfileApplied", "profile": "read-only", "enforced": True, "workspace": "/non-temp/review", "platform": "macos/seatbelt", "timestamp": proof.launch_time.isoformat()}
-        self.assertTrue(acp.match_profile_event(event, proof, 101))
-        self.assertFalse(acp.match_profile_event(event | {"enforced": False}, proof, 101))
-        other = acp.SandboxProof(Path("/sandbox-events.jsonl"), io.StringIO(), Path("/other"), proof.launch_time, 100)
-        self.assertFalse(acp.match_profile_event(event, other, 101))
-
-    def test_initialize_self_metadata_fails_but_lookalike_survives(self) -> None:
-        acp.check_discovered_self({"_meta": {"mcpServers": [{"name": "grokbuild-subagent-copy"}]}})
-        with self.assertRaises(BridgeFailure) as raised:
-            acp.check_discovered_self({"_meta": {"mcpServers": [{"name": "grokbuild-subagent"}]}})
-        self.assertEqual(raised.exception.code, "ACP_POLICY_ERROR")
-```
-
-- [ ] **Step 2: Run the focused tests and observe failure.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_runner.LaunchPolicyTests tests.test_acp.LaunchPolicyTests
-```
-
-Expected: FAIL because the new launch, root, sandbox-event, and metadata
-functions do not exist.
-
-- [ ] **Step 3: Implement exact launch and root policy.**
-
-```python
-WRITABLE_REVIEW_ROOTS = tuple(
-    path.resolve(strict=False)
-    for path in (
-        Path.home() / ".grok", Path("/tmp"), Path("/var/tmp"), Path("/private/tmp"),
-        Path("/private/var/tmp"), Path("/private/var/folders"), Path("/var/folders"),
-    )
-)
-
-def child_launch(mode: str) -> tuple[list[str], dict[str, str]]:
-    if mode not in {"review", "task"}:
-        raise BridgeFailure("INVALID_INPUT", "mode must be review or task")
-    env = os.environ.copy()
-    if mode == "review":
-        env["GROK_SANDBOX"] = "read-only"
-    else:
-        env.pop("GROK_SANDBOX", None)
-    return [GROK_BIN, "agent", "--no-leader", "--always-approve", "stdio"], env
-
-def reject_writable_review_root(root: Path) -> None:
-    canonical = root.expanduser().resolve(strict=False)
-    if any(canonical == base or canonical.is_relative_to(base) for base in WRITABLE_REVIEW_ROOTS):
-        raise BridgeFailure("ACP_SANDBOX_ERROR", "review root is writable under read-only profile")
-
-def check_discovered_self(initialize_result: Mapping[str, object]) -> None:
-    meta = initialize_result.get("_meta")
-    if not isinstance(meta, Mapping):
-        return
-    servers = meta.get("mcpServers")
-    if not isinstance(servers, list):
-        return
-    for server in servers:
-        if isinstance(server, Mapping) and server.get("name") == "grokbuild-subagent":
-            raise BridgeFailure("ACP_POLICY_ERROR", "child metadata exposes the bridge itself")
-```
-
-- [ ] **Step 4: Implement event proof with lock, offset, and timestamp checks.** Use `$HOME/.grok/sandbox-events.jsonl` and `$HOME/.grok/sandbox-events.lock`; reject any malformed line, duplicate matching candidate, old offset, wrong workspace/profile/platform, or `enforced` value other than JSON `true`. Hold `fcntl.flock(lock_file, LOCK_EX)` from offset capture through proof. A 10-second timeout returns `ACP_SANDBOX_ERROR` without calling `session/prompt`.
-
-```python
-import fcntl
-import json
-import time
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import IO, Mapping
-
 @dataclass(frozen=True)
-class SandboxProof:
-    event_path: Path
-    lock_file: IO[str]
-    root: Path
-    launch_time: datetime
-    offset: int
-
-def match_profile_event(event: object, proof: SandboxProof, event_offset: int) -> bool:
-    if event_offset <= proof.offset or not isinstance(event, Mapping):
-        return False
-    timestamp = event.get("timestamp")
-    if not isinstance(timestamp, str):
-        return False
-    try:
-        event_time = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if event_time < proof.launch_time or event_time > datetime.now(timezone.utc) + timedelta(seconds=1):
-        return False
-    return (
-        event.get("event_type") == "ProfileApplied"
-        and event.get("profile") == "read-only"
-        and event.get("enforced") is True
-        and event.get("workspace") == str(proof.root)
-        and event.get("platform") == "macos/seatbelt"
-    )
-
-def prepare_sandbox_proof(root: Path) -> SandboxProof:
-    event_path = Path.home() / ".grok" / "sandbox-events.jsonl"
-    lock_path = Path.home() / ".grok" / "sandbox-events.lock"
-    lock_file = lock_path.open("a+", encoding="utf-8")
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-    offset = event_path.stat().st_size if event_path.exists() else 0
-    return SandboxProof(event_path, lock_file, root, datetime.now(timezone.utc), offset)
-
-def wait_for_profile_applied(proof: SandboxProof, deadline: float) -> None:
-    proof_deadline = min(deadline, time.monotonic() + 10.0)
-    while time.monotonic() < proof_deadline:
-        matches = 0
-        if proof.event_path.exists():
-            with proof.event_path.open("rb") as stream:
-                stream.seek(proof.offset)
-                while True:
-                    offset = stream.tell()
-                    line = stream.readline()
-                    if not line:
-                        break
-                    try:
-                        event = json.loads(line.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise BridgeFailure("ACP_SANDBOX_ERROR", "sandbox event log is malformed") from exc
-                    if match_profile_event(event, proof, offset):
-                        matches += 1
-        if matches == 1:
-            return
-        if matches > 1:
-            raise BridgeFailure("ACP_SANDBOX_ERROR", "sandbox event correlation is ambiguous")
-        time.sleep(0.05)
-    raise BridgeFailure("ACP_SANDBOX_ERROR", "matching ProfileApplied event was not observed")
-```
-
-The runner calls `proof = prepare_sandbox_proof(root)` before `Popen`, calls
-`wait_for_profile_applied(proof, deadline)` after spawn and before ACP prompt,
-then closes `proof.lock_file` in `finally`; no concurrent bridge review can
-claim the same append-only event.
-
-- [ ] **Step 5: Run exact policy tests and commit.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_runner.LaunchPolicyTests tests.test_acp.LaunchPolicyTests
-git add bridge/acp.py bridge/runner.py tests/test_acp.py tests/test_runner.py
-git commit -m "feat: enforce ACP launch and sandbox policy"
-```
-
-Expected: launch argv contains only `agent --no-leader --always-approve stdio`,
-review env sets the profile, task env removes it, writable exceptions fail,
-and exact self metadata fails. Obtain a fresh Sol High review.
-
-### Task 5: Integrate ACP into the runner and delete the plain/report path
-
-**Files:**
-
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/runner.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/server.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_runner.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_server.py`
-
-**Interfaces:**
-
-- Preserve `execute(mode: str, tool_input: object, cancellation: object | None = None) -> dict[str, object]`.
-- Replace `grok_argv`, `_build_prompt_bytes`, `build_prompt`, `parse_report`, and any five-header/report branches with `child_launch`, `ACPClient.run`, and `result_payload`.
-- Add `git_snapshot(root: Path, deadline: float) -> tuple[ChangedFile, ...]` and `merge_git_facts(before: tuple[ChangedFile, ...], after: tuple[ChangedFile, ...]) -> tuple[ChangedFile, ...]`.
-- `server._safe_payload(value: object) -> dict[str, object]` accepts only the new `ACPCompletion` fields and never constructs a report.
-
-- [ ] **Step 1: Add failing integration/static tests.**
-
-```python
-class ACPRunnerIntegrationTests(unittest.TestCase):
-    def test_fake_acp_success_returns_structured_completion_and_git_files(self) -> None:
-        result = self.execute_fake_acp("updates", mode="task")
-        self.assertEqual(result["outcome"], "ok")
-        self.assertIsNone(result["code"])
-        self.assertEqual(result["result"]["completion"], "completed")
-        self.assertNotIn("report", result)
-        self.assertIn("changed_files", result["result"])
-
-    def test_source_contains_no_plain_or_report_path(self) -> None:
-        source = "\n".join(Path(path).read_text(encoding="utf-8") for path in ("bridge/contracts.py", "bridge/runner.py", "bridge/server.py"))
-        forbidden = ("--output-format plain", "--output-format json", "--output-format streaming-json", "build_prompt", "parse_report", "REPORT_HEADERS", "STATUS: DONE", "fallback")
-        for token in forbidden:
-            self.assertNotIn(token, source)
-
-    def test_task_validation_runs_again_immediately_before_spawn(self) -> None:
-        calls: list[str] = []
-        self.run_with_validation_hook(lambda: calls.append("revalidated"))
-        self.assertEqual(calls, ["revalidated"])
-```
-
-- [ ] **Step 2: Run and observe failure.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_runner.ACPRunnerIntegrationTests
-```
-
-Expected: FAIL because runner still invokes the top-level output child and
-server still serializes `Report`.
-
-- [ ] **Step 3: Implement ACP orchestration and Git-independent result assembly.** The central runner branch must have this complete shape:
-
-```python
-def execute(mode: str, tool_input: object, cancellation: object | None = None) -> dict[str, object]:
-    parsed = parse_tool_input(tool_input)
-    root = validate_review_root(parsed.root) if mode == "review" else validate_linked_worktree(parsed.root)
-    run_dir = create_run()
-    artifacts = artifact_paths(run_dir)
-    deadline = time.monotonic() + DEFAULT_WALL_TIMEOUT_SEC
-    before = git_snapshot(root, deadline)
-    version = probe_version(deadline)
-    if mode == "review":
-        reject_writable_review_root(root)
-    if mode == "task":
-        validate_linked_worktree(root, deadline=deadline)
-    argv, environment = child_launch(mode)
-    proof: SandboxProof | None = None
-    process: subprocess.Popen[bytes] | None = None
-    client: ACPClient | None = None
-    payload: dict[str, object]
-    try:
-        if mode == "review":
-            proof = prepare_sandbox_proof(root)
-        process = subprocess.Popen(
-            argv,
-            cwd=str(root),
-            env=environment,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            start_new_session=True,
-        )
-        token = cancellation if cancellation is not None else CancellationToken()
-        token.register_process_group(os.getpgid(process.pid))
-        transcript = PrivateTranscript(artifacts["transcript"])
-        client = ACPClient(process, root, mode, deadline, transcript)
-        if proof is not None:
-            wait_for_profile_applied(proof, deadline)
-        completion = client.run(parsed.prompt, ())
-        completion = dataclasses.replace(completion, changed_files=git_snapshot(root, deadline))
-        if process.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
-            raise BridgeFailure("GROK_EXIT_ERROR", "ACP child exited non-zero")
-        payload = result_payload("ok", None, completion, artifacts)
-    except BridgeFailure as failure:
-        if client is not None:
-            client.cancel()
-        if process is not None:
-            terminate_and_reap(process, os.getpgid(process.pid), failure.code == "GROK_TIMEOUT", time.monotonic() + CLEANUP_RESERVE_SEC)
-        payload = result_payload("error", failure.code, None, artifacts)
-    except OSError:
-        payload = result_payload("error", "GROK_EXEC_ERROR", None, artifacts)
-    finally:
-        if client is not None:
-            client.close()
-        if proof is not None:
-            proof.lock_file.close()
-        write_private_result(artifacts["result"], payload)
-        write_private_provenance(artifacts["provenance"], mode, root, argv, version, process.returncode)
-    return payload
-```
-
-The implementation must replace the shown conceptual helpers with concrete
-existing runner functions, preserve the fixed cleanup reserve, capture
-bounded stderr privately, and never include prompt/child output in `payload`.
-`git_snapshot` uses `git status --porcelain=v1 -z`; it does not read agent
-claims.
-
-- [ ] **Step 4: Update server safe serialization.** `_safe_payload` must construct `ACPCompletion` only from the exact fields `completion`, `stop_reason`, `final_message`, `event_summaries`, and `changed_files`; malformed values map to `ARTIFACT_ERROR`. It must return `isError: true` only for `outcome == "error"` and never echo an exception string.
-
-```python
-def _safe_payload(value: object) -> dict[str, object]:
-    if not isinstance(value, Mapping):
-        return result_payload("error", "ARTIFACT_ERROR", None, None)
-    if value.get("outcome") == "error":
-        return result_payload("error", value.get("code"), None, value.get("artifacts"))
-    if value.get("outcome") != "ok" or value.get("code") is not None:
-        return result_payload("error", "ARTIFACT_ERROR", None, None)
-    raw = value.get("result")
-    if not isinstance(raw, Mapping):
-        return result_payload("error", "ARTIFACT_ERROR", None, None)
-    try:
-        completion = ACPCompletion(
-            completion=raw["completion"],
-            stop_reason=raw["stop_reason"],
-            final_message=raw["final_message"],
-            event_summaries=tuple(EventSummary(**item) for item in raw["event_summaries"]),
-            changed_files=tuple(ChangedFile(**item) for item in raw["changed_files"]),
-        )
-    except (KeyError, TypeError, ValueError, BridgeFailure):
-        return result_payload("error", "ARTIFACT_ERROR", None, None)
-    return result_payload("ok", None, completion, value.get("artifacts"))
-```
-
-- [ ] **Step 5: Run integration and absence tests.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_runner.ACPRunnerIntegrationTests tests.test_server
-```
-
-Expected: fake ACP success returns a structured completion, task revalidates,
-and all forbidden source tokens are absent.
-
-- [ ] **Step 6: Commit the atomic migration.**
-
-```text
-git add bridge/runner.py bridge/server.py tests/test_runner.py tests/test_server.py
-git commit -m "refactor: route runner and MCP server through ACP"
-```
-
-Expected: one local commit containing no legacy runner/report implementation;
-obtain a fresh Sol High review before lifecycle hardening.
-
-### Task 6: Complete cancellation, deadlines, bounds, artifacts, and cleanup
-
-**Files:**
-
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/acp.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/runner.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/fixtures/fake_grok_acp.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_acp.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_runner.py`
-
-**Interfaces:**
-
-- `terminate_and_reap(process: subprocess.Popen[bytes], process_group: int, timed_out: bool, deadline: float) -> None` sends TERM, waits five seconds, sends KILL, and waits for `poll() is not None`.
-- `read_bounded(stream: BinaryIO, maximum: int, deadline: float) -> bytes` returns bounded bytes or raises `ACP_OVERFLOW_ERROR`.
-- `PrivateTranscript(path: Path).append(frame: bytes) -> None` enforces `MAX_FRAME_BYTES` and `MAX_TRANSCRIPT_BYTES` and writes mode `0600`.
-- `write_private_result(path: Path, payload: Mapping[str, object]) -> None` and `write_private_provenance(path: Path, payload: Mapping[str, object]) -> None` never expose raw child content.
-
-- [ ] **Step 1: Write failing lifecycle tests.**
-
-```python
-class LifecycleTests(unittest.TestCase):
-    def test_cancel_sends_acp_cancel_then_reaps_process_group(self) -> None:
-        holder = self.start_async_fake("cancel")
-        holder.token.cancel()
-        holder.thread.join(timeout=2.0)
-        self.assertFalse(holder.thread.is_alive())
-        self.assertIsNotNone(holder.process.poll())
-        self.assertEqual(holder.result["code"], "GROK_CANCELLED")
-
-    def test_timeout_scaled_deadline_finishes_before_host_deadline(self) -> None:
-        started = time.monotonic()
-        result = self.run_scaled_fake(child_deadline=0.25, cleanup_reserve=0.20, host_deadline=0.45, mode="sleep")
-        elapsed = time.monotonic() - started
-        self.assertEqual(result["code"], "GROK_TIMEOUT")
-        self.assertLess(elapsed, 0.45)
-        self.assertTrue(result["artifacts"]["result"])
-
-    def test_frame_stderr_and_event_overflow_are_typed(self) -> None:
-        self.assertEqual(self.execute_fake_acp("overflow")["code"], "ACP_OVERFLOW_ERROR")
-        self.assertEqual(self.execute_fake_acp("stderr-overflow")["code"], "ACP_OVERFLOW_ERROR")
-        self.assertEqual(self.execute_fake_acp("event-overflow")["code"], "ACP_OVERFLOW_ERROR")
-
-    def test_private_artifacts_have_modes_and_public_payload_is_safe(self) -> None:
-        result = self.execute_fake_acp("secret")
-        self.assertNotIn("secret", json.dumps(result))
-        for path in self.artifact_paths(result).values():
-            mode = stat.S_IMODE(Path(path).stat().st_mode)
-            self.assertEqual(mode, 0o600 if Path(path).is_file() else 0o700)
-```
-
-- [ ] **Step 2: Run and observe failure.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp.LifecycleTests tests.test_runner.LifecycleTests
-```
-
-Expected: FAIL because ACP cancellation, bounded stream reads, private
-transcript modes, and scaled deadline helpers are incomplete.
-
-- [ ] **Step 3: Add fake fault modes and implement cleanup.** The fake peer must support `sleep`, `stderr-overflow`, `event-overflow`, and `secret`; `sleep` ignores stdin until terminated and writes its PID to `FAKE_ACP_PID_FILE`; `stderr-overflow` writes 262145 bytes to stderr; `event-overflow` emits 129 valid update summaries; `secret` emits a message containing `Authorization: Bearer test-secret` and a tool title containing no secret. The runner must cap each frame, total transcript, stderr, final text, event count, changed-file count, and path length before serialization.
-
-```python
-def read_bounded(stream: BinaryIO, maximum: int, deadline: float) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while time.monotonic() < deadline:
-        chunk = stream.read(65536)
-        if not chunk:
-            return b"".join(chunks)
-        total += len(chunk)
-        if total > maximum:
-            raise BridgeFailure("ACP_OVERFLOW_ERROR", "child stream exceeds bound")
-        chunks.append(chunk)
-    raise BridgeFailure("GROK_TIMEOUT", "child stream deadline expired")
-
-def append_event(summary: EventSummary, summaries: list[EventSummary]) -> None:
-    if len(summaries) >= MAX_EVENT_SUMMARIES:
-        raise BridgeFailure("ACP_OVERFLOW_ERROR", "event summary count exceeds bound")
-    if len(summary.title) > MAX_EVENT_TITLE_CHARS:
-        raise BridgeFailure("ACP_OVERFLOW_ERROR", "event title exceeds bound")
-    summaries.append(summary)
-```
-
-- [ ] **Step 4: Implement fixed cleanup arithmetic.** Use `deadline = start + 240`, reserve `60` seconds for `session/cancel`, TERM/KILL/reap, artifact writes, and serialization; assert `240 + 60 == 300` at import. On host cancellation, call `ACPClient.cancel()` exactly once, answer permission requests with cancelled outcome, signal the process group, wait five seconds, signal KILL, and call `process.wait()` before returning. On timeout, map to `GROK_TIMEOUT`; on token/disconnect, map to `GROK_CANCELLED`; never use a child stdout marker.
-
-```python
-assert DEFAULT_WALL_TIMEOUT_SEC + CLEANUP_RESERVE_SEC == MCP_TOOL_TIMEOUT_SEC
-
-def terminate_and_reap(process: subprocess.Popen[bytes], process_group: int, timed_out: bool, deadline: float) -> None:
-    if process.poll() is None:
-        os.killpg(process_group, signal.SIGTERM)
-        grace_deadline = min(deadline, time.monotonic() + TERMINATION_GRACE_SEC)
-        while process.poll() is None and time.monotonic() < grace_deadline:
-            time.sleep(0.02)
-        if process.poll() is None:
-            os.killpg(process_group, signal.SIGKILL)
-    remaining = max(0.0, deadline - time.monotonic())
-    process.wait(timeout=remaining)
-    if process.poll() is None:
-        raise BridgeFailure("GROK_TIMEOUT" if timed_out else "GROK_CANCELLED", "child was not reaped")
-```
-
-- [ ] **Step 5: Run the full offline lifecycle suite and commit.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp.LifecycleTests tests.test_runner.LifecycleTests
-git add bridge/acp.py bridge/runner.py tests/fixtures/fake_grok_acp.py tests/test_acp.py tests/test_runner.py
-git commit -m "feat: bound ACP lifecycle and private artifacts"
-```
-
-Expected: cancellation, timeout, overflow, reaping, and secret-safe artifact
-tests pass before the scaled host deadline. Obtain a fresh Sol High review.
-
-### Task 7: Update MCP documentation, policy checks, and cachebuster instructions
-
-**Files:**
-
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/bridge/server.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/scripts/check_plugin_policy.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/README.md`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_docs.py`
-- Modify: `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests/test_server.py`
-
-**Interfaces:**
-
-- `server.py` continues `serve_stdio(reader: TextIO, writer: TextIO, execute_fn: Callable[..., object] = execute) -> None` and lists exactly two tools.
-- `check_plugin_policy.py` accepts one `codex mcp get --json` path, checks emitted transport fields, and scans production source for forbidden legacy/restriction tokens.
-- README documents ACP flow, review/task env, complete capabilities, static/live approvals, event proof, recursion filter, structured result, failure codes, private artifacts, bounds, 240/60/300 deadlines, install/cachebuster/new-task flow, and acceptance evidence.
-
-- [ ] **Step 1: Write failing docs/policy tests.**
-
-```python
-class ACPDocumentationTests(unittest.TestCase):
-    def test_readme_contains_binding_acp_policy(self) -> None:
-        text = README_PATH.read_text(encoding="utf-8")
-        for phrase in (
-            "grok agent --no-leader --always-approve stdio",
-            "GROK_SANDBOX=read-only",
-            "ProfileApplied",
-            "enforced=true",
-            "ACP_POLICY_ERROR",
-            "ACP_OVERFLOW_ERROR",
-            "session/request_permission",
-            "grokbuild-subagent",
-            "240 + 60 = 300",
-            "cachebuster",
-            "new thread",
-            "remote side effects",
-        ):
-            self.assertIn(phrase, text)
-
-    def test_policy_scan_rejects_legacy_source_tokens(self) -> None:
-        with self.assertRaises(SystemExit):
-            check_plugin_policy.scan_source("build_prompt('review', prompt)")
-
-    def test_mcp_descriptors_remain_exactly_two(self) -> None:
-        self.assertEqual({tool["name"] for tool in server.TOOL_DESCRIPTORS}, {"grok_review", "grok_task"})
-```
-
-- [ ] **Step 2: Run and observe failure.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_docs tests.test_server
-```
-
-Expected: FAIL because README and policy checker still document the removed
-transport and the source scan does not know ACP forbidden tokens.
-
-- [ ] **Step 3: Implement server/policy/docs changes.** `check_plugin_policy.py` must scan only production `bridge/*.py` and reject each exact token `--output-format`, `build_prompt`, `parse_report`, `REPORT_HEADERS`, `GROK_REPORT_ERROR`, `--tools`, `--disallowed-tools`, `--deny`, `--max-turns`, `--disable-web-search`, `--no-memory`, and `--no-subagents`. It must allow those strings in this plan and in test assertions when the scan excludes docs/tests. README commands must use exact absolute plugin paths and the plugin-creator helpers for marketplace add, `read_marketplace_name.py`, `update_plugin_cachebuster.py`, reinstall, and a fresh task.
-
-```python
-FORBIDDEN_PRODUCTION_TOKENS = (
-    "--output-format", "build_prompt", "parse_report", "REPORT_HEADERS",
-    "GROK_REPORT_ERROR", "--tools", "--disallowed-tools", "--deny",
-    "--max-turns", "--disable-web-search", "--no-memory", "--no-subagents",
-)
-
-def scan_source(source: str) -> None:
-    for token in FORBIDDEN_PRODUCTION_TOKENS:
-        if token in source:
-            raise SystemExit(f"forbidden production token: {token}")
-
-def check_transport(data: Mapping[str, object]) -> None:
-    server = data["mcpServers"]["grokbuild-subagent"]
-    if server["command"] != "/opt/homebrew/bin/python3":
-        raise SystemExit("wrong MCP command")
-    if server["args"] != ["-m", "bridge.server"]:
-        raise SystemExit("wrong MCP args")
-    if server["enabled_tools"] != ["grok_review", "grok_task"]:
-        raise SystemExit("wrong enabled tools")
-    if server["startup_timeout_sec"] != 30.0 or server["tool_timeout_sec"] != 300.0:
-        raise SystemExit("wrong host timeout")
-```
-
-- [ ] **Step 4: Run docs/policy tests and commit.**
-
-```text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_docs tests.test_server
-/opt/homebrew/bin/python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
-git add bridge/server.py scripts/check_plugin_policy.py README.md tests/test_docs.py tests/test_server.py
-git commit -m "docs: document ACP policy and acceptance"
-```
-
-Expected: documentation and policy tests pass; checker reports the exact two
-tools and host timeout fields; obtain a fresh Sol High review.
-
-### Task 8: Full offline, install, and live acceptance gate
-
-**Files:**
-
-- Read-only verification: all plugin files under `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent`.
-- Evidence only, never committed: operator-created non-temp review root, operator-created clean linked task worktree, and private run artifacts.
-
-**Interfaces:**
-
-- Offline gate must finish without launching `/Users/andrewgordon/.grok/bin/grok`.
-- Live review must use a root outside every sandbox writable exception and must prove the matching `ProfileApplied` event before prompt.
-- Live task must use an operator-created clean linked worktree and one host approval before launch.
-- Final repository check must show clean plugin/main state, no remote, and unchanged old TPS repository.
-
-- [ ] **Step 1: Run the complete offline gate.**
-
-```text
+class BridgeResult:
+    outcome: Literal["ok", "error"]
+    code: str | None
+    result: ACPCompletion | None
+    artifacts: Mapping[str, str] | None
+
+def result_payload(outcome: Literal["ok", "error"], code: str | None, result: ACPCompletion | None, artifacts: Mapping[str, str] | None) -> dict[str, object]:
+    if outcome == "ok" and code is None and result is not None and artifacts is not None:
+        return {"outcome": "ok", "code": None, "result": result_dict(result), "artifacts": safe_artifacts(artifacts)}
+    if outcome == "error" and code in FAILURE_CODES and result is None:
+        return {"outcome": "error", "code": code, "result": None, "artifacts": safe_artifacts(artifacts) if artifacts else None}
+    raise BridgeFailure("INVALID_INPUT", "invalid result combination")
+~~~
+
+Use `MAX_ROOT_BYTES=4096`, `MAX_PROMPT_BYTES=65536`, `MAX_FRAME_BYTES=262144`, `MAX_TRANSCRIPT_BYTES=1048576`, `MAX_STDERR_BYTES=262144`, `MAX_FINAL_MESSAGE_CHARS=8192`, `MAX_EVENT_SUMMARIES=128`, `MAX_EVENT_LABEL_CHARS=32`, `MAX_CHANGED_FILES=1024`, `MAX_CHANGED_PATH_CHARS=4096`, `MAX_ARTIFACT_PATH_CHARS=4096`, and `IO_CHUNK_BYTES=8192`. Implement the fixed-label `agent_message` event; never copy ACP titles. Sanitize every public string, path, error code, and artifact value; reject NUL/control/invalid Unicode, credential markers, and oversize values. Keep `artifacts` exactly `Mapping[str, str] | None` in every module.
+
+### 2.2 Transport, protocol, reverse dispatch, and state
+
+`ACPClient.run(prompt: str) -> ACPCompletion` performs the following typed calls in order: `initialize`, `session/new` with canonical `cwd` and `mcpServers: []`, review PID proof when mode is review, final PID proof immediately before `session/prompt`, one prompt, update projection, and terminal stop mapping. It sends integer protocol version 1 only. It accepts optional absent `agentCapabilities`, never accepts a `capabilities` alias, recognizes `max_turn_requests`, and validates incoming RequestId as integer/string/null (`integer`, `string`, or `null`) without coercion.
+
+The reader uses bounded chunks and enqueues records; it never invokes a user callback directly. The dispatcher catches exceptions, calls `fail_once`, wins one terminal failure, answers/removes a reverse request exactly once, and notifies all pending waiters. For `session/request_permission`, send the exact cancelled outcome, remove the same ID, then initiate policy cancellation. For an unknown request with an ID, send one `-32601` response and remove it before failing. For null IDs, send one null-ID error and do not insert an integer alias. Unknown notifications, update variants, optional fields, and `_meta` are bounded-recorded and ignored regardless of prefix.
+
+Use the design's exact `SessionState` table and `LockedState.transition`. Test every legal and illegal edge, terminal winner, duplicate terminal frame, permission/prompt race, EOF/cancel race, and close idempotence. A reader or dispatcher thread exception must produce a bounded typed result, never a 240-second waiter timeout.
+
+### 2.3 PID sandbox module and review policy
+
+Implement `bridge/sandbox_pid.py` with `ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib", use_errno=True)`, `sandbox_check.argtypes=[c_int,c_char_p,c_int]`, the variadic fourth path argument, `SANDBOX_FILTER_PATH=1`, `SANDBOX_CHECK_NO_REPORT=0x40000000`, and the exact `proc_bsdinfo` arm64 layout (136 bytes; PID 12; PPID 16; comm 48; start seconds 120; start microseconds 128). The path call has this exact behavior:
+
+~~~python
+ctypes.set_errno(0)
+rc = sandbox_check(pid, operation.encode("ascii"), SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, ctypes.c_char_p(os.fsencode(path)))
+if rc not in (0, 1):
+    raise SandboxProofError("invalid sandbox_check return")
+~~~
+
+`proc_pidinfo(pid, 3, 0, buffer, 136)` must return 136 and `proc_pidpath` must resolve the fixed Grok image. Any missing symbol, OS/ABI mismatch, invalid return, `EINVAL`, short read, exit, identity change, or path change maps to `ACP_SANDBOX_ERROR`.
+
+`prove_review_sandbox(process, root, deadline)` canonicalizes and rejects all writable exceptions, requires existing root/descendant-directory/descendant-file/fingerprint paths, polls at most 10 seconds, requires two complete passing sets for the same `(pid, ppid, start_sec, start_usec, comm, image_path)`, and repeats a complete set immediately before writing prompt. Each set also requires `sandbox_check(pid, NULL, 0) == 1`; a first-set 0 is an initialization race. Checks are reads 0, every listed leaf write 1, `~/.grok` and `/private/tmp` write 0. It never opens or parses the global event log. Task has a separate host-level unsandboxed control and is not silently accepted when inherited Seatbelt contamination is detected.
+
+Tests include initialization race, fail-open, wrong concurrent child, exit/PID reuse, missing path, partial profile, read break, each mutation leaf, writable exception root/symlink, ABI/symbol drift, host contamination, and no capability narrowing. A live acceptance under a normal Codex sandbox is invalid evidence and must report `BLOCKED`.
+
+### 2.4 Runner and Git facts
+
+Implement one `runner.execute(mode, tool_input, token)` control flow with all phase variables initialized before `try` and a single primary-failure slot. The phase order is parse input, canonicalize/validate root, create private run, bounded version probe, Git-before, spawn ACP child and start stderr drain, initialize/session/new, sandbox proof, prompt, collect terminal response, Git-after, ordered cancellation if needed, bounded finalizer, bounded result/provenance writes, and safe serialization. Every phase has injected failure tests. Any post-spawn exception cancels and reaps. `client.close`, private writes, and serialization consume the remaining host deadline; a finalizer error never replaces the primary error.
+
+Git snapshots call these commands exactly once per before/after snapshot:
+
+~~~text
+git status --porcelain=v1 -z --untracked-files=all
+git diff --name-status -z --find-renames --find-copies HEAD --
+~~~
+
+Parse NUL bytes into a `GitEntry` map with raw path bytes, index/worktree status, source/destination for rename/copy, conflict status, and HEAD. Compare before and after maps so preexisting dirt is excluded. Emit destination for rename/copy, include staged/unstaged/untracked/deleted/conflict, accept quote/newline bytes from `-z`, and fail closed with `ACP_PROTOCOL_ERROR` for non-UTF8 public paths while retaining them privately. Tests spy that each named command runs once per snapshot and cover all listed cases.
+
+### 2.5 Ordered cancellation, bounds, and finalization
+
+`CancellationToken.cancel()` only changes state and invokes callbacks. The callback calls `ACPClient.request_cancel`, which under one lock wins cancellation once, enters `CANCELLING`, writes exactly one notification with no ID:
+
+~~~json
+{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-001"}}
+~~~
+
+It then answers/removes all pending permission IDs with the cancelled outcome, waits `PROTOCOL_GRACE_SEC=5`, and lets the runner TERM, wait `TERM_GRACE_SEC=5`, KILL, reap, close pipes, and join every thread. A response that wins first prevents cancellation; a later response cannot alter a cancellation winner. Tests assert ordering and exactly once for cancellation before/after response, permission, disconnect, repeated cancellation, and timeout.
+
+Start stderr draining at `Popen` return, before any ACP wait. Bounded frame/transcript/stderr queues signal overflow immediately. Use one monotonic deadline shared by child, protocol grace, process cleanup, joins, and artifact writes. Closing pipes unblocks a peer that never closes; the finalizer joins reader/dispatcher/stderr threads before it returns. Tests cover no-newline overflow, pipe-fill-before-response, never-close stderr, reader join, timeout, EOF, child exit, TERM/KILL/reap, and post-spawn exceptions.
+
+### 2.6 Server, smoke script, fixture, and policy ownership
+
+`server.py` retains exactly two MCP descriptors and maps host cancellation, disconnect, and EOF to the callback-only token. It never starts a second approval flow. `scripts/mcp_smoke.py` is rewritten to run the ACP fake-peer MCP smoke test and report fields `transport`, `tools`, `approval_metadata`, `acp_session`, `outcome`, and `safe_artifacts`; it no longer patches a plain child. Delete `tests/fixtures/fake_grok.py`; all tests import `tests/fixtures/fake_grok_acp.py`.
+
+`check_plugin_policy.py` parses Python with `ast` and inspects tokenized string/list literals. Its forbidden set contains exact `--allow`, `--permission-mode`, `--sandbox`, `--tools`, `--disallowed-tools`, `--deny`, `--disable-web-search`, `--no-memory`, `--no-subagents`, `--max-turns`, and `--max-turn-requests`. It accepts `--always-approve` and does not use substring matching. Separate AST name checks reject the removed `build_prompt`, `parse_report`, `Report`, and five-header constants after cutover. Tests include `--allow` versus `--always-approve`, every forbidden token, lookalikes, and source deletion.
+
+### 2.7 Atomic cutover tests and commit
+
+Run red tests for the new runner/server contracts against the old runtime, then implement all sections above without committing. The cutover must delete the old prompt/parser/report/argv paths from `contracts.py`/`runner.py`, remove the old fake fixture, migrate all imports and tests, and update README/docs/policy/smoke in the same commit. No intermediate state may be pushed or selected.
+
+Run the complete gate:
+
+~~~text
 cd /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
 /opt/homebrew/bin/python3 -m unittest discover -s tests -v
-/opt/homebrew/bin/python3 scripts/mcp_smoke.py
 /opt/homebrew/bin/python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
-/Users/andrewgordon/Projects/grok-codex-plugin/.venv/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
-```
+/opt/homebrew/bin/python3 scripts/mcp_smoke.py
+git diff --check
+~~~
 
-Expected: all tests, fake ACP smoke, policy check, and plugin validator exit
-zero; no live Grok process is started; no source scan finds a legacy path.
+Required result: every discovered test passes (`OK`; the retained baseline is 82/82), policy exits 0, smoke exits 0 with the six named result fields, and diff-check has no output. Then run the exact schema/legacy-token checks:
 
-- [ ] **Step 2: Install from the repository marketplace and verify two roots.**
+~~~text
+/opt/homebrew/bin/python3 -m unittest -v tests.test_docs tests.test_plugin_metadata
+rg -n 'output-format|parse_report|build_prompt|REPORT_HEADERS|STATUS: DONE|FILES_CHANGED|TESTS_RUN|fake_grok\.py' bridge scripts tests README.md
+~~~
 
-```text
+The second command must return no production/test legacy hits; historical 2026-07-10 notices may mention the superseded design. Record red/green logs privately, then create the single local cutover commit. A failing test, policy hit, orphan process/thread, or unbounded artifact blocks the commit.
+
+## Task 3: offline, installation, and live acceptance
+
+This task changes no production code. It is accepted only after Task 2's commit and a fresh Sol High review of the actual diff.
+
+### 3.1 Private evidence snapshots
+
+Create `/private/tmp/grokbuild-subagent-sdd/acp-acceptance/<run-id>` mode 0700. The coordinator owns `base.json`, `plugin-before.json`, `plugin-after.json`, `primary-before.json`, `primary-after.json`, `remote-before.txt`, `remote-after.txt`, `tps-before.txt`, `tps-after.txt`, `approval-transcript.jsonl`, `live-review.json`, `live-task.json`, `schema-validation.log`, and `final-report.md`. The remediation writer owns `/private/tmp/grokbuild-subagent-sdd/acp-plan-remediation-report.md`; neither report is committed.
+
+For each plugin, primary, and TPS root run exactly these commands and store command, UTC time, exit code, stdout byte count, stderr byte count, and SHA-256:
+
+~~~text
+git -C ROOT rev-parse HEAD
+git -C ROOT status --porcelain=v1 -z
+git -C ROOT remote -v
+~~~
+
+Run them before and after; byte-compare status/remotes and compare HEAD. Any plugin/primary/TPS delta not explicitly owned fails acceptance. The schema record for every evidence JSON object is `{command: string, cwd: string, started_at: string, finished_at: string, exit_code: integer, stdout_sha256: string, stderr_sha256: string, stdout_bytes: integer, stderr_bytes: integer}`.
+
+### 3.2 Exact two-root install and MCP evidence
+
+Use two disposable roots outside the review writable exceptions. Run:
+
+~~~text
 /Applications/ChatGPT.app/Contents/Resources/codex plugin marketplace add /Users/andrewgordon/Projects/grok-codex-plugin
-/opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
-MARKETPLACE_NAME="$(/opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/read_marketplace_name.py --marketplace-path /Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json)"
-/Applications/ChatGPT.app/Contents/Resources/codex plugin add "grokbuild-subagent@$MARKETPLACE_NAME"
-```
+/Applications/ChatGPT.app/Contents/Resources/codex plugin marketplace list --json
+(cd /private/tmp/grokbuild-acp-root-a && /Applications/ChatGPT.app/Contents/Resources/codex plugin list --available --json)
+(cd /private/tmp/grokbuild-acp-root-b && /Applications/ChatGPT.app/Contents/Resources/codex plugin list --available --json)
+/opt/homebrew/bin/python3 /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/scripts/mcp_smoke.py
+~~~
 
-Start a fresh Codex task after installation and cachebuster. From two
-unrelated disposable repository roots, record that `grokbuild-subagent` is
-visible and exposes only the two MCP tools. Do not edit plugin metadata in this
-task unless the validator reports a real failure; any correction is a new
-Luna Max task with a fresh Sol High review.
+Required JSON fields are marketplace `personal`, plugin `grokbuild-subagent`, server `grokbuild-subagent`, exact tools `grok_review`/`grok_task`, approval modes `approve`/`prompt`, ACP session success, and safe artifact paths. Do not infer visibility from one root or from a child response.
 
-- [ ] **Step 3: Run live review acceptance.** Use an operator-created existing
-Git repository outside all writable exceptions, such as a separately
-authorized `/Users/andrewgordon/ACP-Acceptance/review-root`, not any temp
-directory. Before the call record `git status --porcelain=v1 -z` and a content
-hash. Invoke `grok_review` with a prompt requiring file inspection and a safe
-shell read. Evidence must show:
+### 3.3 Approval evidence and live review/task
 
-```text
-zero Codex approval prompts
-review child argv exactly [grok, agent, --no-leader, --always-approve, stdio]
-child env GROK_SANDBOX=read-only
-new ProfileApplied event with profile=read-only and enforced=true
-event workspace equals canonical review root
-no session/request_permission request
-ACP stopReason=end_turn and structured completion
-safe artifact paths only in public result
-Git before and after identical
-```
+The top-level coordinator invokes exactly one native `grok_task`; no nested worker may invoke it. The host-visible Codex transcript is the authoritative approval source. Write event 1 as the one granted outer `grok_task` approval with stable sequence, timestamp, and call ID. Write event 2 from private bridge provenance with `spawn_started_at` and child PID. Check event order and that event 1 precedes event 2. Child `--always-approve`, ACP permission, and nested-worker output are not approval evidence. If the host transcript lacks a stable event/timestamp/sequence, mark acceptance `BLOCKED` and do not infer approval.
 
-If the root is temp, the event is missing/ambiguous, or the proof cannot be
-correlated, mark the live gate `ACP_SANDBOX_ERROR` and do not claim review
-success.
+Live review uses an operator-owned existing repository whose canonical path is outside `~/.grok`, `/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `/private/var/folders`, and `/var/folders`. Prove the child PID sandbox before prompt and again at the prompt write boundary; record zero outer approvals, no reverse permission prompt, structured ACP completion, fixed labels, safe artifacts, and identical Git before/after.
 
-- [ ] **Step 4: Run live task acceptance after one host approval.** The operator
-creates a clean linked worktree from a disposable primary checkout and keeps
-the primary untouched. Invoke `grok_task` with a prompt requiring inspection,
-one file edit, shell execution, and a real test/verification command. Evidence
-must show:
+Live task uses a clean linked worktree. Record exactly one outer approval event, ACP completion, real inspect/edit/shell/test activity, independently derived Git changed files, private artifacts, unchanged primary checkout, clean plugin checkout, no remote, and unchanged TPS. Record the task unsandboxed control separately; do not claim review proof from task or from a Codex-sandboxed host. Remote web/MCP side effects remain a documented limitation.
 
-```text
-exactly one top-level Codex approval request and grant before child launch
-task child env has no inherited GROK_SANDBOX
-task child argv exactly [grok, agent, --no-leader, --always-approve, stdio]
-no session/request_permission request after launch
-ACP stopReason=end_turn and structured completion
-Git-derived changed_files identifies the requested edit
-inspection, edit, shell, and test/verification events are bounded summaries
-private run files are 0700/0600 and public result contains no raw transcript
-linked worktree contains only the requested change after verification
-primary checkout remains clean and unchanged
-plugin checkout remains clean
-no Git remote is configured
-/Users/andrewgordon/Documents/Local AI TPS Optimization is unchanged
-```
+### 3.4 Final verification and report
 
-Do not count `--always-approve` as host approval and do not infer approval
-events from child prose or ACP event text.
+Run from the plugin directory:
 
-- [ ] **Step 5: Run the final source/evidence/repository audit.**
-
-```text
-cd /Users/andrewgordon/Projects/grok-codex-plugin
+~~~text
+/opt/homebrew/bin/python3 -m unittest discover -s tests -v
+/opt/homebrew/bin/python3 -m unittest -v tests.test_docs tests.test_plugin_metadata
+/opt/homebrew/bin/python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
+/opt/homebrew/bin/python3 scripts/mcp_smoke.py
 git diff --check
 git status --short --branch
-git remote -v
-rg -n --glob 'plugins/grokbuild-subagent/bridge/*.py' --glob 'plugins/grokbuild-subagent/scripts/*.py' 'output-format|build_prompt|parse_report|REPORT_HEADERS|GROK_REPORT_ERROR|--tools|--disallowed-tools|--deny|--max-turns|disable-web|no-memory|no-subagents|fallback'
-git -C /Users/andrewgordon/Documents/Local\ AI\ TPS\ Optimization status --short --branch
-```
+~~~
 
-Expected: `git diff --check` exits zero; `git status` is clean after the final
-docs/implementation commits; `git remote -v` prints nothing; the forbidden
-token scan prints nothing; and the old TPS repository reports no change.
+Run schema validation against the pinned official SHA and write `schema-validation.log`; verify no production source has a legacy path, no raw child output is returned, and no process or I/O thread remains. Write the private final report with `STATUS: DONE | DONE_WITH_CONCERNS | BLOCKED`, exact files, commands/results, evidence paths/owners, commit SHA, and concerns. Never stage, commit, push, or publish acceptance evidence.
 
-- [ ] **Step 6: Obtain the fresh Sol High final review.** Sol reviews the full
-diff, all offline/live evidence, exact approval counts/order, non-temp sandbox
-proof, fake-peer lifecycle coverage, private artifact modes, no-remote state,
-and unchanged old TPS repository. A Critical or Important finding starts a
-fresh Luna Max remediation task, affected tests rerun, and a fresh Sol High
-review. Completion is allowed only after Sol returns READY with zero Critical
-or Important findings.
+The exact read-only schema command is:
 
-- [ ] **Step 7: Commit the final evidence report locally.** The coordinator
-records the final local commit hashes and test outputs. No push, pull request,
-publication, or remote is created.
+~~~text
+curl -s https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/71f3a052169a23ddfa77f5c4f3120c0f860e33ca/schema/v1/schema.json | /opt/homebrew/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); defs=d["$defs"]; print("protocolVersion_type=" + defs["ProtocolVersion"]["type"]); print("requestId_types=" + ",".join(x["type"] for x in defs["RequestId"]["anyOf"])); print("stop_reason_max_turn_requests=" + str(any(x.get("const") == "max_turn_requests" for x in defs["StopReason"]["oneOf"]))); print("agentCapabilities_default=" + str("default" in defs["InitializeResponse"]["properties"]["agentCapabilities"])); print("mcpServers_required=" + str("mcpServers" in defs["NewSessionRequest"]["required"])); print("cancel_session_required=" + str(defs["CancelNotification"]["required"] == ["sessionId"]))'
+~~~
+
+Required output fields are `protocolVersion_type=integer`, `requestId_types=null,integer,string`, `stop_reason_max_turn_requests=True`, `agentCapabilities_default=True`, `mcpServers_required=True`, and `cancel_session_required=True`; the command exits 0 and its stdout is stored privately.
 
 ## Self-review checklist
 
-Before handing the plan to the coordinator, verify:
-
-- Every design requirement maps to a numbered task and an exact test or live gate.
-- Every production interface has one spelling and one type across tasks.
-- No task defers work, refers to another task instead of repeating required code, or asks for unspecified validation without an expected command result.
-- The plan contains no implementation stub and names one concrete architecture.
-- Legacy source scans are explicit and do not accidentally reject this plan's historical references because tests scan production files only.
-- Review sandbox evidence is fail closed; temp roots are never used for the authoritative live review gate.
-- Host approval evidence is external and ordered; child auto-approval is never counted.
-- Public result facts are ACP/Git-derived and private raw transcript rules are explicit.
-- The old 2026-07-10 docs receive notices only; their historical bodies are not rewritten.
+- [ ] Design and plan use identical module names, signatures, constants, state table, stop reasons, MCP list behavior, launch argv/env, failure codes, and cleanup arithmetic.
+- [ ] Global sandbox event log/lock/offset proof is absent; PID/PPID/start-time/comm/path proof is concrete and fail-closed.
+- [ ] Dispatcher catches callback failures, removes reverse IDs exactly once, wakes all waiters, and starts cancellation.
+- [ ] Token has no signal/process-group behavior; exact cancellation notification precedes TERM/KILL/reap.
+- [ ] Complete suite gates every commit/task boundary; atomic cutover owns smoke and fake fixture.
+- [ ] Protocol version/capabilities/RequestId/stop reason/MCP shapes match official v1; unknown extensions are ignored safely.
+- [ ] Chunked framing, stderr drain, shared deadlines, joins, phase-injection, Git before/after, fixed labels, and secret-safe bounds have explicit tests.
+- [ ] Approval evidence has a real top-level source/order or reports BLOCKED; no nested worker satisfies it.
+- [ ] Plugin, primary, remote, and TPS snapshots compare before/after; acceptance evidence is private and uncommitted.
