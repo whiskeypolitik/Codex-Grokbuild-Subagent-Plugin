@@ -22,7 +22,7 @@ The audited `VasiHemanth/grok-build-plugin` repository is reference-only at [336
 
 ## Launch and capability policy
 
-The executable is `/Users/andrewgordon/.grok/bin/grok`. A bounded version probe records a non-empty version privately. Both modes use the exact argv below, with `shell=False`, `cwd=canonical_root`, `stdin=PIPE`, `stdout=PIPE`, `stderr=PIPE`, and `start_new_session=True`:
+The executable is `/Users/andrewgordon/.grok/bin/grok`. A bounded version probe records a non-empty version privately. Task mode may remain future-compatible at this probe boundary: it records any non-empty bounded version but does not use that fact as a review-safety claim. Review mode must additionally match the exact allowlist below before any prompt. Both modes use the exact argv below, with `shell=False`, `cwd=canonical_root`, `stdin=PIPE`, `stdout=PIPE`, `stderr=PIPE`, and `start_new_session=True`:
 
 ~~~text
 review: /Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio
@@ -30,6 +30,40 @@ task:   /Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve st
 ~~~
 
 Review copies the host environment and sets `GROK_SANDBOX=read-only`. Task copies it and removes `GROK_SANDBOX`. The agent argv never contains `--sandbox`, `--allow`, `--permission-mode`, `--tools`, `--disallowed-tools`, `--deny`, a web/MCP/memory/subagent disabler, or a turn cap. A tokenized AST policy check rejects every forbidden token exactly and accepts `--always-approve` without substring confusion.
+
+The proven review release tuple is an exact, fail-closed allowlist entry named `macos-26.5.2-25F84-arm64-grok-0.2.93-f00f96316d4b`:
+
+~~~text
+Darwin product version/build/architecture:
+  sw_vers -productVersion = 26.5.2
+  sw_vers -buildVersion   = 25F84
+  uname -m                = arm64
+Grok --version:
+  grok 0.2.93 (f00f96316d4b) [stable]
+Configured executable:
+  /Users/andrewgordon/.grok/bin/grok
+Resolved image:
+  /Users/andrewgordon/.grok/downloads/grok-0.2.93-macos-aarch64
+Resolved image SHA-256:
+  2a97ba675bd992aa9b981e2e83776460d94f469b510c0b8efe28b50d236d767c
+Sandbox ABI:
+  /usr/lib/system/libsystem_sandbox.dylib
+  exported sandbox_check symbol; current stub version 2680.120.12
+  fixed args [c_int, c_char_p, c_int], variadic path argument
+  SANDBOX_FILTER_PATH = 1
+  SANDBOX_CHECK_NO_REPORT = 0x40000000
+Process identity ABI:
+  /usr/lib/libproc.dylib exports proc_pidinfo and proc_pidpath
+  PROC_PIDTBSDINFO = 3; proc_bsdinfo sizeof=136
+  PID offset 12; PPID offset 16; comm offset 48
+  start seconds offset 120; start microseconds offset 128
+Installed read-only profile documentation:
+  /Users/andrewgordon/.grok/docs/user-guide/18-sandbox.md
+  SHA-256 7595d854ba706a78ed3a325d1b39eda1093d5d731a3ecc4448d11f60624d49d
+  read-only rule: read everywhere; write only ~/.grok and the Darwin temp roots
+~~~
+
+The review gate computes this tuple from the host and resolved executable, including the image and profile-document hashes, and rejects any mismatch as `ACP_SANDBOX_ERROR` before `session/prompt`. A future Grok version, changed symlink/resolved image or hash, OS product/build/architecture, dylib/symbol/ABI/constant, process layout, or profile-document fingerprint requires a new host-level Sol proof and a new allowlist entry. A non-empty future version from the task-only probe never bypasses this review gate.
 
 `--always-approve` prevents an inner Grok prompt. An unexpected `session/request_permission` is a deterministic `ACP_POLICY_ERROR`, never a second user approval. ACP tool `kind` and optional `rawInput` are display/data fields and are not a mutation security boundary. Review enforcement is the local filesystem Seatbelt profile; remote web/MCP effects remain an explicit limitation.
 
@@ -55,13 +89,13 @@ file-write-flags    -> 1       file-write-times    -> 1
 file-write-acl      -> 1       file-write-xattr    -> 1
 ~~~
 
-The operation set is run against the canonical review root, the existing descendant directory, the existing descendant file, and one existing non-exception profile-fingerprint path. It also checks existing `~/.grok` and `/private/tmp` controls with `file-write* -> 0`. The root/descendant/file checks are mandatory; one root inode does not prove all paths. The fixed built-in profile's process-wide Seatbelt rule supplies the all-descendant guarantee, while the concrete sentinels detect a partial or wrong profile.
+The operation set is run against the canonical review root, the existing descendant directory, the existing descendant file, and the existing non-exception control path `/Applications/ChatGPT.app/Contents/Resources/codex` (audit SHA-256 `e48ce8a0455b97ba25aa6b373f694ad7788f960c4bfc311f68b6d5bf7121f2f4`). The installed profile-document fingerprint is separately required to match the allowlist tuple above. It also checks existing `~/.grok` and `/private/tmp` controls with `file-write* -> 0`. The root/descendant/file/control checks are mandatory; one root inode does not prove all paths. The fixed built-in profile's process-wide Seatbelt rule supplies the all-descendant guarantee, while the concrete sentinels detect a partial or wrong profile.
 
 Each set also calls `sandbox_check(pid, NULL, 0)` and requires profile presence return 1 after identity authentication. A first-set presence value of 0 is an initialization race, not proof of an unsandboxed child; the two consecutive complete sets must both include presence 1.
 
 Polling lasts at most 10 seconds. A query set must pass twice consecutively for the same identity. The full set is repeated immediately before writing the `session/prompt` frame; no prompt is written if that final pass fails. The proof fails on timeout, child exit, identity race, missing sentinel, any read denial, any allowed/invalid mutation check, writable-root rejection failure, ABI/SPI absence, or host deadline. Task mode has a separate unsandboxed control (`sandbox_check(task_pid, NULL, 0) == 0`, root reads 0, valid root writes 0) and is never used as review evidence. Live acceptance is invalid if the bridge host itself is already Seatbelt-sandboxed; it must report that contamination rather than infer a result.
 
-The private SPI is a compatibility risk. It is guarded by the self-test and the live Grok/macOS version gate; unsupported versions fail closed. The proof covers local filesystem effects only. macOS child-network restriction is a no-op, so remote MCP/web side effects remain outside the read-only claim.
+The private SPI is a compatibility risk. It is guarded by the self-test and the exact release/profile/image allowlist; unsupported versions fail closed. The proof covers local filesystem effects only. macOS child-network restriction is a no-op, so remote MCP/web side effects remain outside the read-only claim. Tests must include a valid exact tuple, a future non-empty Grok version, changed symlink/resolved image/hash, OS product/build/architecture drift, dylib/symbol/ABI/constant drift, profile-document fingerprint drift, and stale-PID rejection.
 
 ## Public contracts and bounds
 
@@ -76,7 +110,7 @@ Errors have `outcome: "error"`, one code from the set below, `result: null`, and
 The shared typed definitions are:
 
 ~~~python
-ChangedFile(path: str, kind: Literal["added", "modified", "deleted", "renamed", "untracked"])
+ChangedFile(path: str, kind: Literal["added", "modified", "deleted", "renamed", "copied", "conflict", "untracked"])
 EventSummary(kind: Literal["agent_message", "tool_call", "tool_update", "plan"], status: Literal["pending", "in_progress", "completed", "failed", "unknown"], label: Literal["agent message", "tool call", "tool update", "plan"])
 ACPCompletion(completion: Literal["completed"], stop_reason: Literal["end_turn"], final_message: str | None, event_summaries: tuple[EventSummary, ...], changed_files: tuple[ChangedFile, ...])
 BridgeResult(outcome: Literal["ok", "error"], code: str | None, result: ACPCompletion | None, artifacts: Mapping[str, str] | None)
@@ -94,7 +128,9 @@ MAX_STDERR_BYTES=262144             MAX_FINAL_MESSAGE_CHARS=8192
 MAX_EVENT_SUMMARIES=128             MAX_EVENT_LABEL_CHARS=32
 MAX_CHANGED_FILES=1024              MAX_CHANGED_PATH_CHARS=4096
 MAX_ARTIFACT_PATH_CHARS=4096        IO_CHUNK_BYTES=8192
+MAX_GIT_FILE_BYTES=16777216         MAX_GIT_SNAPSHOT_BYTES=67108864
 DEFAULT_WALL_TIMEOUT_SEC=240        CLEANUP_RESERVE_SEC=60
+HOST_TIMEOUT_SEC=300
 PROTOCOL_GRACE_SEC=5                TERM_GRACE_SEC=5
 ~~~
 
@@ -104,25 +140,28 @@ The public failure codes are exactly `INVALID_INPUT`, `INVALID_ROOT`, `INVALID_W
 
 ## ACP v1 wire contract
 
-ACP protocol version 1 is the JSON integer 1. The client sends `initialize` with `protocolVersion: 1`, `clientCapabilities: {}`, and `clientInfo: {name: "grokbuild-subagent", version: "1"}`. The response must have integer `protocolVersion: 1`; string `"1"` is rejected. `agentCapabilities` is optional and uses schema defaults; absence is valid because this client consumes only baseline `session/new`, `session/prompt`, `session/cancel`, and `session/update`. There is no `capabilities` alias. Optional `_meta`, `agentInfo`, and extension fields are retained privately and never gated unless required by a feature actually used.
+ACP protocol version 1 is the JSON integer 1. The client sends `initialize` with `protocolVersion: 1`, `clientCapabilities: {}`, and `clientInfo: {name: "grokbuild-subagent", version: "1"}`. The response must have integer `protocolVersion: 1`; string `"1"` is rejected. `agentCapabilities` is optional and uses schema defaults; absence is valid because this client consumes only baseline `session/new`, `session/prompt`, `session/cancel`, and `session/update`. There is no `capabilities` alias. Extension fields remain private; the supported Grok `_meta.mcpServers` recursion extension is the deliberate version-gated exception defined below, while unrelated optional fields are not policy inputs.
 
-Outgoing request IDs are unique integers. Incoming JSON-RPC RequestId values are legal integer/string/null (`integer`, `string`, or `null`). Non-null reverse IDs are tracked as `int | str`; null IDs are answered with a null-ID error exactly once and are not inserted into a set of integers. No alias or coercion is permitted. Responses require exactly one of `result` or `error`, and their ID must match one pending outgoing integer request exactly once.
+Outgoing request IDs are unique integers. Incoming JSON-RPC RequestId values are legal integer/string/null (`integer`, `string`, or `null`). Non-null reverse IDs are tracked as `int | str`; null IDs are never inserted into reverse tracking because `null` is not a request identity. For each null-ID permission or unknown reverse request frame, emit exactly one independent JSON-RPC 2.0 Invalid Request response `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`; repeated null frames each receive their own response and are not cross-frame deduplicated. No alias or coercion is permitted. Responses require exactly one of `result` or `error`, and their ID must match one pending outgoing integer request exactly once.
 
-`session/new` is sent after initialization with canonical `cwd` and `mcpServers: []`. The public two-tool input contract has no client-supplied MCP list, so the bridge does not claim to preserve entries that do not exist. An empty ACP list does not disable normal Grok config/plugin/project discovery; the client proves this by inspecting initialize `_meta.mcpServers`. If the metadata contains the exact name `grokbuild-subagent`, the call fails closed. Lookalikes are not removed. No global MCP, web, memory, skill, shell, edit, or subagent capability is disabled. If a future public contract adds entries, it must first implement and test the official v1 shapes: stdio `{name, command, args, env}` (all required as specified), HTTP `{type:"http", name, url, headers}`, and SSE `{type:"sse", name, url, headers}`, and wire the validated values into `session/new`; this plan does not add that input.
+`session/new` is sent only after initialize metadata passes the supported-release recursion gate, with canonical `cwd` and the honest `mcpServers: []`. For the proven release tuple, `InitializeResponse.result._meta` must be a non-null object containing a key named exactly `mcpServers` whose value is an array of at most 64 entries. Each entry must be one recognized, bounded object: stdio requires exactly `name` (non-empty, at most 256 characters), `command`, `args`, and `env`; HTTP/SSE requires exactly `type`, `name`, `url`, and `headers`; optional `_meta` is an object or null and all other item keys are schema drift. `args`, `env`, and `headers` are capped at 64 entries with bounded strings. The observed 0.2.93 wire shape is the empty array; this parser is version-gated to the allowlist tuple above and must fail `ACP_POLICY_ERROR` before `session/new` on absent `_meta`, null `_meta`, absent/renamed `mcpServers`, wrong types, truncated objects, oversize arrays/names, or any shape drift. If a recognized entry has the exact case-sensitive name `grokbuild-subagent`, the call fails closed. Lookalikes and unrelated names pass. The public two-tool input contract has no client-supplied MCP list, so the bridge does not claim to preserve entries that do not exist. The client still sends `mcpServers: []` and leaves normal Grok config/plugin/project discovery enabled. No global MCP, web, memory, skill, shell, edit, or subagent capability is disabled. If a future public contract adds entries, it must first implement and test the official v1 shapes and update this version-gated parser; this plan does not add that input.
 
-The prompt frame is exactly:
+The prompt frame is constructed only from the validated `session/new` response; no literal session ID is used in production:
 
-~~~json
-{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"session-001","prompt":[{"type":"text","text":"validated prompt"}]}}
+~~~python
+session_id = require_non_empty_session_id(session_new_response["result"]["sessionId"])
+prompt_frame = {"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "validated prompt"}]}}
 ~~~
 
-Recognized updates are `agent_message_chunk`, `tool_call`, `tool_call_update`, `plan`, and `agent_thought_chunk`; only bounded text chunks and fixed protocol labels are projected. Unknown notifications and update variants are ignored after bounded private recording, regardless of prefix. Unknown optional fields and `_meta` are ignored regardless of vendor. Unknown requests with IDs receive JSON-RPC method-not-found (`-32601`) exactly once, are removed from reverse tracking, and then cause `ACP_PROTOCOL_ERROR`.
+The cancellation frame uses that same `session_id`. A literal `session-001` is fixture-only (fake-peer tests), never a bridge value. The fake peer also returns a non-default ID such as `session-9f3c` and the wire tests assert that both prompt and cancel correlate to that returned value.
+
+Recognized updates are `agent_message_chunk`, `tool_call`, `tool_call_update`, `plan`, and `agent_thought_chunk`; only bounded text chunks and fixed protocol labels are projected. Unknown notifications and update variants are ignored after bounded private recording, regardless of prefix. Unknown optional fields and unrelated `_meta` keys are ignored regardless of vendor; the version-gated `_meta.mcpServers` key is validated as specified above. Unknown requests with non-null IDs receive JSON-RPC method-not-found (`-32601`) exactly once, are removed from reverse tracking, and then cause `ACP_PROTOCOL_ERROR`; a null-ID unknown request uses the per-frame `-32600 Invalid Request` rule above.
 
 The terminal stop reasons are exact ACP v1 values: `end_turn` succeeds; `cancelled` is `GROK_CANCELLED` only when host cancellation won; `max_tokens`, `max_turn_requests`, and `refusal` are `ACP_POLICY_ERROR`; `error` or an unknown/missing value is `ACP_PROTOCOL_ERROR`. The spelling is `max_turn_requests`, never `max_turns`.
 
 ## Locked transport state machine
 
-`acp.py` has a concrete `SessionState` enum: `NEW`, `SPAWNED`, `INITIALIZING`, `INITIALIZED`, `SESSION_CREATING`, `SESSION_READY`, `PROMPTING`, `COMPLETING`, `CANCELLING`, `CLOSING`, `CLOSED`, and `FAILED`. A single lock protects state, `terminal_winner`, pending maps, reverse IDs, and cancellation flags. The only legal transitions are:
+`acp.py` has a concrete `SessionState` enum: `NEW`, `SPAWNED`, `INITIALIZING`, `INITIALIZED`, `SESSION_CREATING`, `SESSION_READY`, `PROMPTING`, `COMPLETING`, `CANCELLING`, `CLOSING`, `CLOSED`, and `FAILED`. A single lock protects state, the immutable public `terminal_outcome`, the independent exactly-once `shutdown_started` flag, pending maps, reverse IDs, and cancellation flags. The only legal transitions are:
 
 ~~~text
 NEW -> SPAWNED
@@ -134,68 +173,81 @@ SESSION_READY -> PROMPTING | CANCELLING | CLOSING | FAILED
 PROMPTING -> COMPLETING | CANCELLING | FAILED
 COMPLETING -> CLOSING | CANCELLING | FAILED
 CANCELLING -> CLOSING | FAILED
-FAILED -> CLOSING
+FAILED -> CANCELLING | CLOSING
 CLOSING -> CLOSED
 CLOSED -> (none)
 ~~~
 
-`transition(new_state)` checks this table under the lock and raises a typed protocol failure for every illegal edge. `try_win_terminal(kind)` records exactly one of `completed`, `cancelled`, `failed`, or `timeout`; later response/EOF/cancel races only wake waiters and cannot replace the winner. The implementation has an exhaustive legal/illegal matrix and race tests for response-vs-cancel, EOF-vs-cancel, permission-vs-prompt response, duplicate terminal frames, and idempotent close.
+`transition(new_state)` checks this table under the lock and raises a typed protocol failure for every illegal edge. `try_win_terminal(kind)` records exactly one immutable public `terminal_outcome` of `completed`, `cancelled`, `failed`, or `timeout`; later response/EOF/cancel races only wake waiters and cannot replace the outcome. `shutdown_started` is independent: `begin_protocol_shutdown()` atomically sets it once when a live session has a non-completed outcome, even if the winner is already `failed` or `timeout`. A failure path legally enters `FAILED -> CANCELLING -> CLOSING` when a session exists, or `FAILED -> CLOSING` when no session exists; cancellation uses the same `CANCELLING` path, while a completed outcome suppresses cancellation. The implementation has an exhaustive legal/illegal matrix and race tests for response-vs-cancel, EOF-vs-cancel, permission-vs-prompt response, duplicate terminal frames, and idempotent close.
 
 The reader performs bounded chunk framing and enqueues records. A dispatcher thread drains a bounded queue for responses, notifications, and reverse requests; every callback is exception-safe. On any callback failure it atomically records one primary terminal failure, sends/removes the reverse response exactly once, wakes every pending waiter, and initiates ordered cancellation. The reader never lets an agent callback exception escape and die silently.
 
 ## Cancellation and process lifecycle
 
-`CancellationToken` contains only a lock, a boolean, and callbacks. `cancel()` sets the flag and invokes callbacks; it never sends a signal and never knows a process group. `server.py` uses it for MCP cancellation, disconnect, and EOF. The ACP client/runner own this exact sequence when cancellation wins:
+`CancellationToken` contains only a lock, a boolean, and callbacks. `cancel()` sets the flag and invokes callbacks; it never sends a signal and never knows a process group. `server.py` uses it for MCP cancellation, disconnect, and EOF. The ACP client/runner own this exact sequence when cancellation or a failure/timeout shutdown begins:
 
-1. Under the state lock, win `terminal_winner=cancelled` once and enter `CANCELLING`.
-2. If a session exists, write exactly one notification with no ID and expect no response: `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-001"}}`.
-3. Atomically answer and remove every pending permission reverse request with `{"jsonrpc":"2.0","id":<same-id>,"result":{"outcome":{"outcome":"cancelled"}}}`. Duplicate reverse requests/responses are ignored and never answered twice.
+1. Under the state lock, cancellation attempts `terminal_outcome=cancelled` once; a failure or timeout already owns `terminal_outcome=failed|timeout` and does not need to win again. If the outcome is not `completed` and a session exists, atomically set `shutdown_started` once and enter `CANCELLING` (including the legal `FAILED -> CANCELLING` edge).
+2. If a session exists and `shutdown_started` was newly set, write exactly one notification with no ID and expect no response, constructing it from the validated `session_id`: `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}}`.
+3. Atomically answer and remove every pending non-null permission reverse request with `{"jsonrpc":"2.0","id":reverse_id,"result":{"outcome":{"outcome":"cancelled"}}}`. A null permission frame receives its independent `-32600 Invalid Request` response and is never inserted into the pending map. Duplicate non-null reverse requests/responses are ignored and never answered twice.
 4. Wait at most `PROTOCOL_GRACE_SEC=5` for the prompt response and final updates.
 5. Send process-group TERM, wait `TERM_GRACE_SEC=5`, then KILL and reap. Close pipes and join every I/O thread before the shared cleanup deadline.
 
-If a prompt response wins before cancellation, it commits completion and cancellation performs no protocol send. If cancellation wins first, a later prompt response cannot change the public result. The sequence is tested before/after response, during a permission request, on disconnect, and on repeated cancellation; exactly one `session/cancel` notification and one reverse response are asserted.
+If a prompt response wins before cancellation, it commits `terminal_outcome=completed` and cancellation performs no protocol send. If cancellation, failure, or timeout wins first, a later prompt response cannot change the public result. The sequence is tested before/after response, during a permission request and permission-callback exception, on disconnect, on repeated cancellation, and for unknown-request/dispatcher-exception failures; exactly one `session/cancel` notification is asserted for every live non-completed session, each pending permission receives one response/removal, protocol grace is clipped to the remaining host window, and TERM/KILL/reap follow it.
 
 Framing uses `os.read`/bounded chunks (`IO_CHUNK_BYTES`) and a bytearray that never exceeds `MAX_FRAME_BYTES + 1`; it never calls `readline`. A no-newline frame that crosses the bound fails immediately. Stderr draining starts concurrently at spawn, uses the same bounded chunk/deadline model, and signals the dispatcher on overflow. Reader, dispatcher, and stderr threads are joined to the shared cleanup deadline; closing a pipe is the unblock path for a never-closing peer. Tests cover oversized no-newline data, pipe-fill-before-response, never-close stderr, and a reader that ignores EOF.
 
 ## Runner, Git, artifacts, and finalization
 
-`runner.execute` initializes every phase variable before one `try` block: `primary_failure`, `process`, `client`, `argv`, `version`, `before`, `after`, `run_dir`, `session_id`, `reader`, `stderr_reader`, and `artifact_state`. Every pre- and post-spawn operation maps to one typed failure. A non-throwing finalizer runs under the original host deadline, calls ACP cancellation before TERM/KILL, joins all threads, reaps every spawned process, and writes result/provenance only within the remaining 60-second reserve. A finalizer exception is private secondary evidence and cannot replace the primary failure; failure to finish before the host deadline is `GROK_TIMEOUT`.
+`runner.execute` initializes every phase variable before one `try` block: `primary_failure`, `process`, `client`, `argv`, `version`, `before`, `after`, `run_dir`, `session_id`, `reader`, `stderr_reader`, and `artifact_state`. At entry it records one monotonic `start`, then derives absolute `child_deadline = start + 240` and `host_deadline = start + 300`; no later operation opens a new window. Every pre- and post-spawn operation maps to one typed failure. Child version/ACP/prompt/protocol work cannot run past `child_deadline`. A non-throwing finalizer runs only until `host_deadline`, calls ACP cancellation before TERM/KILL, joins all threads, reaps every spawned process, and writes result/provenance only in the remaining host window. Each protocol and TERM grace is `min(5, max(0, host_deadline - monotonic()))`; if no time remains it is zero. A finalizer exception is private secondary evidence and cannot replace the primary failure; failure to finish before the host deadline is `GROK_TIMEOUT`.
 
-The child deadline is 240 seconds, the host deadline is 300 seconds, and the fixed cleanup reserve is 60 seconds (`240 + 60 = 300`). Version probes and all pipes are bounded too; version stdout/stderr cannot allocate an unbounded capture. Phase-injection tests cover parse, root, run creation, version, Git-before, spawn, initialize, session/new, sandbox proof, prompt write, prompt response, Git-after, client close, artifact write, serialization, TERM, KILL, and reap.
+The child deadline is 240 seconds, the host deadline is 300 seconds, and the fixed cleanup reserve is 60 seconds (`240 + 60 = 300`). Once the child deadline is reached, no new child/protocol work starts; cancellation/grace, TERM/KILL, reap, thread joins, and bounded artifact/result finalization use only remaining host time. Early failure/cancel follows the same host-window rule and never extends either absolute deadline. Version probes and all pipes are bounded too; version stdout/stderr cannot allocate an unbounded capture. Phase-injection tests cover parse, root, run creation, version, Git-before, spawn, initialize, session/new, sandbox proof, prompt write, prompt response, Git-after, client close, artifact write, serialization, TERM, KILL, and reap, plus a fake child that tries to consume the 240-second window and assertions that cleanup returns before 300 seconds.
 
-Git facts are independent of ACP prose. `GitEntry` stores raw path bytes, index/worktree status, rename/copy source bytes, and a canonical operation; `GitSnapshot` stores a tuple of entries and the observed HEAD. Each snapshot runs these commands exactly once, with `cwd=canonical_root`, `LC_ALL=C`, bounded stdout, and `check=True`:
+Git facts are independent of ACP prose. `GitEntry` stores raw path bytes, index/worktree status, rename/copy source bytes, a canonical operation, bounded worktree content identity (`sha256` of raw bytes plus mode and size, or `None` for absent/deleted), and bounded index identity (raw blob OID, mode, and stage, or `None`). `GitSnapshot` stores a tuple of entries and the observed HEAD. Each snapshot runs these commands exactly once, with `cwd=canonical_root`, `LC_ALL=C`, bounded stdout, and `check=True`:
 
 ~~~text
 git status --porcelain=v1 -z --untracked-files=all
 git diff --name-status -z --find-renames --find-copies HEAD --
+git ls-files --stage -z --cached
 ~~~
 
-The `-z` parser consumes raw NUL-delimited bytes, handles status fields and the two-path rename/copy ordering by emitting the destination path, and treats quotes/newlines as path bytes rather than syntax. A non-UTF-8 path remains private and causes `ACP_PROTOCOL_ERROR` before public projection; it is never replacement-decoded. `derive_delta(before, after)` compares maps and reports only changes introduced after the before snapshot, including staged, unstaged, untracked, deleted, renamed, copied, conflict, quoted, and preexisting-dirty cases. The same command invocation count is asserted in tests; no claim is made without these calls.
+The `-z` parser consumes raw NUL-delimited bytes. Status records parse the two status bytes and path; rename/copy records consume `source\0destination\0` and emit the destination; `git diff --name-status` consumes `Rddd\0source\0destination\0` or `Cddd\0source\0destination\0` where `ddd` is the decimal similarity score; `git ls-files --stage` consumes `mode SP oid SP stage TAB path NUL`. Quotes and newlines are path bytes, never syntax. The parser accepts staged, unstaged, untracked, deleted, rename, copy, and unmerged/conflict status combinations and maps them canonically to `added|modified|deleted|renamed|copied|conflict|untracked`. Every path is retained as bytes until the public projection; a non-UTF-8 path remains private and causes `ACP_PROTOCOL_ERROR`, never replacement decoding. For every path in the union, the snapshot then uses bounded `os.lstat` and raw-byte reads: regular-file bytes are streamed in `IO_CHUNK_BYTES` chunks up to `MAX_GIT_FILE_BYTES`, symlink targets are hashed as `os.fsencode(os.readlink(path_bytes))`, and other modes hash a mode marker; total path/byte work is capped by `MAX_CHANGED_FILES` and `MAX_GIT_SNAPSHOT_BYTES`, with overflow as `ACP_OVERFLOW_ERROR`. `derive_delta(before, after)` compares status/name-status, worktree hash/mode/size, and index OID/mode/stage maps, so a same-status worktree edit or same-status index edit is detected while preexisting dirt is excluded. It reports only changes introduced after the before snapshot, including staged, unstaged, untracked, deleted, renamed, copied, conflict, quoted, non-UTF8-private, and preexisting-dirty cases. The same command invocation count and content-sensitive identity comparisons are asserted in tests; no unchanged-state claim is valid from status alone.
 
-Private run artifacts live below `$HOME/Library/Application Support/grokbuild-subagent/runs/<run-id>` with directory mode 0700 and file mode 0600: `prompt.txt`, `transcript.ndjson`, `stderr.txt`, `git-before.json`, `git-after.json`, `result.json`, and `provenance.json`. Provenance contains mode, root, argv, executable, observed version, protocol version, event counts, stop reason, exit code, and artifact names only. Public artifacts expose only bounded absolute paths under this run directory.
+Private run artifacts live below `$HOME/Library/Application Support/grokbuild-subagent/runs/{run_id}` with directory mode 0700 and file mode 0600: `prompt.txt`, `transcript.ndjson`, `stderr.txt`, `git-before.json`, `git-after.json`, `result.json`, and `provenance.json`. `run_id` is a bounded bridge-generated identifier. Provenance contains mode, root, argv, executable, observed version, protocol version, event counts, stop reason, exit code, and artifact names only. Public artifacts expose only bounded absolute paths under this run directory.
 
 ## MCP policy and recursion
 
-The `.mcp.json` server remains exactly two tools, review approval `approve`, task approval `prompt`, startup timeout 30, tool timeout 300. The child receives `mcpServers: []`; this does not suppress normal Grok configuration discovery. After initialize, `_meta.mcpServers` is inspected for the exact self name and causes a fail-closed policy error. Arbitrary normal Grok MCP, web, memory, skill, shell, edit, and subagent capabilities remain enabled. This is not a claim that nonexistent client-supplied entries were preserved.
+The `.mcp.json` server remains exactly two tools, review approval `approve`, task approval `prompt`, startup timeout 30, tool timeout 300. The child receives the honest `mcpServers: []`; this does not suppress normal Grok configuration discovery. For the allowlisted Grok tuple, initialize `_meta` must contain a bounded `mcpServers` array using the recognized official stdio/http/sse object shapes described above. Missing, null, wrong-type, renamed, truncated, oversize, or otherwise drifted metadata is `ACP_POLICY_ERROR` before `session/new`; an exact case-sensitive `grokbuild-subagent` entry is also `ACP_POLICY_ERROR`, while lookalikes and unrelated servers pass. Arbitrary normal Grok MCP, web, memory, skill, shell, edit, and subagent capabilities remain enabled. This is not a claim that nonexistent client-supplied entries were preserved. Runner-to-wire fixtures cover exact self, lookalike, unrelated, empty, absent, null, wrong type, oversize list/name, renamed key, truncated item, and schema drift.
 
 ## Evidence and acceptance
 
-All acceptance evidence is private and uncommitted. The coordinator owns `/private/tmp/grokbuild-subagent-sdd/acp-acceptance/<run-id>/` (0700) containing `base.json`, `plugin-before.json`, `plugin-after.json`, `primary-before.json`, `primary-after.json`, `remote-before.txt`, `remote-after.txt`, `tps-before.txt`, `tps-after.txt`, `approval-transcript.jsonl`, `live-review.json`, `live-task.json`, `schema-validation.log`, and `final-report.md`. The required remediation report is `/private/tmp/grokbuild-subagent-sdd/acp-plan-remediation-report.md`, owned by the remediation writer and never committed.
+All acceptance evidence is private and uncommitted. The coordinator owns `/private/tmp/grokbuild-subagent-sdd/acp-acceptance/{run_id}/` (0700) containing `base.json`, `plugin-before.json`, `plugin-after.json`, `primary-before.json`, `primary-after.json`, `remote-before.txt`, `remote-after.txt`, `tps-before.txt`, `tps-after.txt`, `approval-transcript.jsonl`, `live-review.json`, `live-task.json`, `schema-validation.log`, and `final-report.md`. The required remediation report is `/private/tmp/grokbuild-subagent-sdd/acp-plan-remediation-report.md`, owned by the remediation writer and never committed.
 
-Before implementation, record `git -C /Users/andrewgordon/Projects/grok-codex-plugin rev-parse HEAD`, `git status --porcelain=v1 -z`, `git remote -v`, and the same status/HEAD/remote commands for the primary checkout and `/Users/andrewgordon/Documents/Local AI TPS Optimization`. Store command, UTC timestamp, exit code, stdout byte count, and SHA-256 in each JSON record. Repeat after acceptance and byte-compare before/after; any unexpected plugin, primary, remote, or TPS change fails.
+Before implementation, record `git -C /Users/andrewgordon/Projects/grok-codex-plugin rev-parse HEAD`, `git status --porcelain=v1 -z`, `git remote -v`, and the same status/HEAD/remote commands for the primary checkout and `/Users/andrewgordon/Documents/Local AI TPS Optimization`. Store command, UTC timestamp, exit code, stdout byte count, and SHA-256 in each JSON record. For the plugin and primary review roots, also store the bounded per-path worktree SHA-256/mode/size and index OID/mode/stage identities from the Git snapshot contract; do not accept a status-only unchanged claim. Repeat after acceptance and byte-compare before/after; any unexpected plugin, primary, remote, or TPS change fails.
 
 The top-level coordinator, not a nested worker, invokes exactly one native `grok_task`. The authoritative approval source is the host's visible Codex transcript event stream. `approval-transcript.jsonl` must contain event 1 as the granted `grok_task` host approval with a stable sequence and timestamp, and event 2 as the bridge provenance `spawn_started_at` for the child. The file records `{event, source, kind, tool, approval, timestamp, call_id, spawn_started_at, pid}` and the counted order. Child `--always-approve`, ACP permission, or nested-worker output cannot satisfy event 1. If the host cannot expose a stable event/timestamp/sequence, acceptance is honestly `BLOCKED`; no timing inference is allowed.
 
-Two unrelated roots are used for install visibility. The exact commands and required result fields are:
+Two existing, named, operator-owned repository roots outside every writable exception are used for install visibility. No root is created, removed, or mutated. The exact preflight commands and observed read-only results on 2026-07-11 are:
 
 ~~~text
+test -d /Users/andrewgordon/Projects/grok-codex-plugin
+# exit 0
+git -C /Users/andrewgordon/Projects/grok-codex-plugin status --porcelain=v1
+# exit 0; empty stdout
+
+test -d /Users/andrewgordon/Projects/ClawOCR
+# exit 0
+git -C /Users/andrewgordon/Projects/ClawOCR status --porcelain=v1
+# exit 0; empty stdout
+
 /Applications/ChatGPT.app/Contents/Resources/codex plugin marketplace add /Users/andrewgordon/Projects/grok-codex-plugin
 /Applications/ChatGPT.app/Contents/Resources/codex plugin marketplace list --json
-(cd /private/tmp/grokbuild-acp-root-a && /Applications/ChatGPT.app/Contents/Resources/codex plugin list --available --json)
-(cd /private/tmp/grokbuild-acp-root-b && /Applications/ChatGPT.app/Contents/Resources/codex plugin list --available --json)
+cd /Users/andrewgordon/Projects/grok-codex-plugin && /Applications/ChatGPT.app/Contents/Resources/codex plugin list --available --json
+cd /Users/andrewgordon/Projects/grok-codex-plugin && /Applications/ChatGPT.app/Contents/Resources/codex mcp get grokbuild-subagent
+cd /Users/andrewgordon/Projects/ClawOCR && /Applications/ChatGPT.app/Contents/Resources/codex plugin list --available --json
+cd /Users/andrewgordon/Projects/ClawOCR && /Applications/ChatGPT.app/Contents/Resources/codex mcp get grokbuild-subagent
 ~~~
 
-The JSON evidence must show marketplace `personal`, plugin `grokbuild-subagent`, MCP server `grokbuild-subagent`, enabled tools exactly `grok_review` and `grok_task`, and approval modes `approve` and `prompt`. The MCP smoke command is `/opt/homebrew/bin/python3 scripts/mcp_smoke.py`; its result fields are `transport`, `tools`, `approval_metadata`, `acp_session`, `outcome`, and `safe_artifacts`.
+Each `plugin list` command must exit 0 and show installed `grokbuild-subagent@personal` enabled with source `/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent`. Each `mcp get` command must exit 0 and show enabled stdio `/opt/homebrew/bin/python3 -m bridge.server`, that plugin cwd, exactly `grok_review, grok_task`, startup timeout 30, tool timeout 300, and default task approval `prompt`; the installed descriptor separately records review `approve`. The JSON evidence must show marketplace `personal`, plugin `grokbuild-subagent`, MCP server `grokbuild-subagent`, enabled tools exactly `grok_review` and `grok_task`, and approval modes `approve` and `prompt`. The MCP smoke command is `/opt/homebrew/bin/python3 scripts/mcp_smoke.py`; its result fields are `transport`, `tools`, `approval_metadata`, `acp_session`, `outcome`, and `safe_artifacts`. Acceptance stores the exact command result and fails if either preflight root is missing, dirty unexpectedly, or produces different required metadata; the roots are not `/private/tmp` and are not disposable installation directories.
 
 Live review uses an operator-created repository outside every writable exception and records the PID proof, zero outer approvals, ACP completion, safe artifacts, and unchanged Git state. Live task uses a clean linked worktree and records exactly one outer approval, real inspect/edit/shell/test activity, ACP completion, Git delta, private artifacts, unchanged primary checkout, clean plugin checkout, no remote, and unchanged TPS. Remote side effects remain a documented limitation. No acceptance evidence is committed, pushed, or published.
 
@@ -203,18 +255,18 @@ Live review uses an operator-created repository outside every writable exception
 
 | Finding | Binding closure |
 |---|---|
-| C1 | Delete global event-log proof; use `sandbox_pid.py`, exact PID identity, ABI gate, two passing polls, final pre-prompt poll, existing root/descendant/file and writable controls, unsandboxed task control, stale-PID/race tests, and fail-closed SPI risk. |
-| C2 | Queue/dispatcher catches callback exceptions; one terminal failure winner, exact reverse response/removal, waiter wake, ordered cancellation, permission/unknown-request tests. |
+| C1 | Delete global event-log proof; use the exact macOS/Grok/image/profile allowlist tuple, `sandbox_pid.py`, exact PID identity, ABI gate, two passing polls, final pre-prompt poll, existing root/descendant/file and writable controls, unsandboxed task control, stale-PID/race tests, and fail-closed SPI risk. |
+| C2 | Task 1 is isolated ACP transport/client, PID module, callback-only token, and fake peer only; raw-byte Git and public sanitization red tests move to Task 2, whose single atomic commit owns their implementations and tests. |
 | C3 | Token signals callbacks only; client sends exact notification once, cancels pending permissions, protocol grace, TERM/KILL/reap; race/disconnect tests. |
 | C4 | Prep modules may coexist only unselected; one atomic cutover owns runner/server/contracts/smoke/policy/tests/docs and deletes old fixture/parser/argv paths; complete suite gates every boundary. |
-| I1 | Integer protocol 1 only; optional `agentCapabilities` defaults; no alias; `max_turn_requests`; RequestId int/string/null. |
+| I1 | Separate immutable `terminal_outcome` from exactly-once `shutdown_started`; failed/timeout live sessions legally take `FAILED -> CANCELLING -> CLOSING`, answer/remove permissions, protocol-grace, TERM/KILL/reap, while completed suppresses cancellation. |
 | I2 | Locked enum/table/transition function and exhaustive legal/illegal/race tests. |
-| I3 | Chunk framing, concurrent stderr drain, shared deadline, bounded queues, joins, and four blocking/overflow tests. |
+| I3 | Chunk framing, concurrent stderr drain, bounded queues, separate `start+240` child and `start+300` host deadlines, clipped 5-second graces, joins, and reserve-preservation tests. |
 | I4 | One typed control flow with initialized phases, one primary failure, bounded non-throwing finalizer/reap, and phase injection tests. |
-| I5 | Canonical raw-byte snapshots/deltas, before/after comparison, exact Git commands, all status/rename/copy/conflict/quoted/non-UTF8 fixtures. |
+| I5 | Canonical raw-byte snapshots/deltas with worktree content and index OID/mode identity, before/after comparison, exact status/diff/ls-files commands, all status/rename/copy/conflict/quoted/non-UTF8 fixtures, and same-status edits. |
 | I6 | Fixed labels and sanitization/bounds across final text, paths, errors, artifact values; secret/control/oversize tests per channel. |
-| I7 | Empty `mcpServers: []` is authoritative for the current no-entry input; Grok discovery remains enabled and exact self metadata fails closed. Official shapes are required before any future entry input. |
-| I8 | All bounded unknown notifications, update variants, optional fields, and `_meta` are ignored regardless of prefix; only unknown requests with IDs get method-not-found. |
+| I7 | Empty `mcpServers: []` is sent honestly; supported-release `_meta.mcpServers` is present, bounded, strictly parsed before `session/new`, exact self fails, lookalikes pass, and every absent/null/type/size/rename/drift fixture fails closed. |
+| I8 | All bounded unknown notifications, update variants, optional fields, and unrelated `_meta` keys are ignored regardless of prefix; the gated recursion key is validated; only non-null unknown requests get method-not-found. |
 | I9 | Event/private artifact paths, owners, commands, schema, before/after snapshots, exact approval event order, and honest host-evidence block are defined. |
 | M1 | `artifacts: Mapping[str, str] | None` is shared exactly. |
 | M2 | `agent_message` is a fixed-label bounded event, with final text separately sanitized. |
