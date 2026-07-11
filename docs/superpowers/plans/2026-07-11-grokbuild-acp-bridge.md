@@ -25,21 +25,23 @@ grok --version = grok 0.2.93 (f00f96316d4b) [stable]
 configured executable = /Users/andrewgordon/.grok/bin/grok
 resolved image = /Users/andrewgordon/.grok/downloads/grok-0.2.93-macos-aarch64
 resolved image sha256 = 2a97ba675bd992aa9b981e2e83776460d94f469b510c0b8efe28b50d236d767c
-sandbox dylib = /usr/lib/system/libsystem_sandbox.dylib; sandbox_check; stub 2680.120.12
+sandbox dylib = /usr/lib/system/libsystem_sandbox.dylib; exported sandbox_check symbol
 sandbox ABI = fixed [c_int,c_char_p,c_int] plus variadic path; SANDBOX_FILTER_PATH=1; SANDBOX_CHECK_NO_REPORT=0x40000000
 libproc = /usr/lib/libproc.dylib; proc_pidinfo/proc_pidpath; PROC_PIDTBSDINFO = 3
 proc_bsdinfo = sizeof 136; PID 12; PPID 16; comm 48; start_sec 120; start_usec 128
 profile guide = /Users/andrewgordon/.grok/docs/user-guide/18-sandbox.md
-profile guide sha256 = 7595d854ba706a78ed3a325d1b39eda1093d5d731a3ecc4448d11f60624d49d
+profile guide sha256 = 7595d854ba706a78ed3a325d1b39eda1093d5d731a3ecc4448d11f60624d49d5
 ~~~
 
-`prove_review_sandbox` computes every field, including resolved image/profile-guide hashes, and fails `ACP_SANDBOX_ERROR` before any prompt on any mismatch. A future non-empty Grok version, changed symlink/target/hash, OS product/build/architecture, dylib/symbol/ABI/constant/layout, or profile-guide fingerprint requires a new host-level Sol proof and a new allowlist entry; it cannot pass by satisfying sparse path checks.
+`prove_review_sandbox` computes every field, including resolved image/control/profile-guide hashes, and fails `ACP_SANDBOX_ERROR` before any prompt on any mismatch. Its first validation asserts that every allowlisted SHA-256 is exactly `[0-9a-f]{64}`, then hashes the installed file and requires equality. A future non-empty Grok version, changed symlink/target/hash, OS product/build/architecture, dylib/symbol/ABI/constant/layout, or profile-guide fingerprint requires a new host-level Sol proof and a new allowlist entry; it cannot pass by satisfying sparse path checks.
 
 ## Shared file ownership
 
 The atomic cutover owns these paths. No worker edits a path outside this list:
 
 ~~~text
+plugins/grokbuild-subagent/.codex-plugin/plugin.json  (version/cachebuster)
+plugins/grokbuild-subagent/.mcp.json
 plugins/grokbuild-subagent/bridge/acp.py
 plugins/grokbuild-subagent/bridge/sandbox_pid.py
 plugins/grokbuild-subagent/bridge/contracts.py
@@ -49,6 +51,7 @@ plugins/grokbuild-subagent/scripts/mcp_smoke.py
 plugins/grokbuild-subagent/scripts/check_plugin_policy.py
 plugins/grokbuild-subagent/README.md
 plugins/grokbuild-subagent/tests/fixtures/fake_grok_acp.py
+plugins/grokbuild-subagent/tests/fixtures/codex-mcp-get.json
 plugins/grokbuild-subagent/tests/test_acp.py
 plugins/grokbuild-subagent/tests/test_sandbox_pid.py
 plugins/grokbuild-subagent/tests/test_contracts.py
@@ -59,7 +62,7 @@ plugins/grokbuild-subagent/tests/test_plugin_metadata.py
 plugins/grokbuild-subagent/tests/fixtures/fake_grok.py  (delete)
 ~~~
 
-`.mcp.json`, `plugin.json`, marketplace metadata, and existing root/worktree rules remain unchanged except where tests require the ACP contract to be documented. No production code is selected from the preparatory module until the atomic cutover.
+No file outside this exact list is edited by Task 2. The authoritative ACP design and plan documents are not Task 2 cutover files. The plugin version/cachebuster change, if needed for the atomic cutover, is limited to `.codex-plugin/plugin.json`; no marketplace metadata or root/worktree rules are edited. No production code is selected from the preparatory module until the atomic cutover.
 
 ## Task 1: prepare ACP modules and a fake protocol peer
 
@@ -72,9 +75,9 @@ Add only `tests/test_acp.py` and `tests/test_sandbox_pid.py` with failing tests 
 1. integer protocol version 1; rejection of string `"1"`; optional absent `agentCapabilities`; no `capabilities` alias; exact `max_turn_requests` stop reason; integer/string/null RequestId fixtures;
 2. `SessionState` legal and illegal transitions, one immutable terminal outcome plus independent shutdown flag, duplicate terminal frames, close idempotence, response-vs-cancel and EOF-vs-cancel races;
 3. response correlation, reverse request queueing, permission cancellation response, unknown request method-not-found, reverse ID removal, duplicate-response prevention, waiter wake, and exception-safe dispatcher;
-4. unknown notifications/update variants/optional fields/unrelated `_meta` keys ignored regardless of vendor prefix, while the supported-release `_meta.mcpServers` recursion fixture is strict;
+4. unknown notifications/update variants/optional fields and every `_meta` key ignored as bounded private extension data regardless of vendor prefix; recursion is covered by the inherited child-marker guard fixtures in Task 2;
 5. chunk framing with a no-newline oversized frame, pipe fill before response, never-closing stderr, bounded transcript, and reader-thread join;
-6. exact `session/cancel` notification with no ID, before/after prompt-response cancellation, disconnect, exactly-once behavior, no TERM before protocol grace, and correlation with a non-default fake `session_id`;
+6. exact `session/cancel` notification with no ID, before/after prompt-response cancellation, disconnect, exactly-once behavior, callback-only cancellation, ACP notification/write ordering, protocol-grace boundary, and correlation with a non-default fake `session_id`; no OS signal, process-group, TERM, KILL, or reap behavior is tested in Task 1;
 7. sandbox ABI gate, return semantics, full identity, two consecutive polls, final pre-prompt poll, missing sentinel, stale/reused PID, identity race, invalid `EINVAL`, writable exception root, task unsandboxed control, and host Seatbelt contamination.
 
 Raw-byte Git snapshots/deltas and fixed public-label/result/artifact sanitization are intentionally not Task 1 work. Their red tests belong to `tests/test_contracts.py` and `tests/test_runner.py` in the uncommitted Task 2 cutover, where `contracts.py` and `runner.py` are modified and implemented. Task 1 must not edit those owner files or claim those behaviors.
@@ -160,11 +163,11 @@ class LockedState:
 
 `acp.py` adds a bounded NDJSON reader using `os.read(fd, 8192)`, a response map keyed by outgoing integer IDs, a reverse map keyed by legal non-null integer/string IDs, a bounded notification/reverse queue, one writer lock, and a dispatcher whose callback boundary catches every exception. `sandbox_pid.py` is still isolated from production selection and exposes the exact ABI constants and identity dataclass described in the design.
 
-`CancellationToken` is implemented here as a lock, flag, and callback list. Its `cancel()` method never calls `kill`, `terminate`, `send_signal`, or process-group code. The process owner will attach those behaviors in Task 2.
+`CancellationToken` is implemented here as a lock, flag, and callback list. Its `cancel()` method never calls `kill`, `terminate`, `send_signal`, or process-group code. Task 1 tests only the callback, ACP `session/cancel` write, and protocol-grace boundary. The process owner attaches TERM/KILL/reap ordering in Task 2 `runner.py`/`tests/test_runner.py`.
 
 ### 1.3 Fake peer and focused green run
 
-`tests/fixtures/fake_grok_acp.py` speaks only ACP NDJSON. It supports initialize with every recursion-metadata fixture, session/new, session/prompt, session/cancel, `session/update`, reverse permission, unknown request, malformed frame, oversized frame, EOF, stderr-fill, never-close, and configurable response/cancel races. It never emits a legacy report or output-format mode.
+`tests/fixtures/fake_grok_acp.py` speaks only ACP NDJSON. It supports initialize with bounded opaque `_meta` variants, session/new, session/prompt, session/cancel, `session/update`, reverse permission, unknown request, malformed frame, oversized frame, EOF, stderr-fill, never-close, and configurable response/cancel races. It never emits a legacy report or output-format mode. Marker/bridge-server recursion fixtures are owned by Task 2 `tests/test_server.py` and `tests/test_runner.py`.
 
 Run:
 
@@ -189,13 +192,19 @@ Replace the old contract with these dataclasses and exact bounds:
 @dataclass(frozen=True)
 class ChangedFile:
     path: str
-    kind: Literal["added", "modified", "deleted", "renamed", "copied", "conflict", "untracked"]
+    kind: Literal["added", "modified", "deleted", "renamed", "conflict", "untracked"]
 
 @dataclass(frozen=True)
 class EventSummary:
     kind: Literal["agent_message", "tool_call", "tool_update", "plan"]
     status: Literal["pending", "in_progress", "completed", "failed", "unknown"]
     label: Literal["agent message", "tool call", "tool update", "plan"]
+
+@dataclass(frozen=True)
+class ACPTurn:
+    stop_reason: Literal["end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal", "error"]
+    final_message: str | None
+    event_summaries: tuple[EventSummary, ...]
 
 @dataclass(frozen=True)
 class ACPCompletion:
@@ -224,9 +233,9 @@ Use `MAX_ROOT_BYTES=4096`, `MAX_PROMPT_BYTES=65536`, `MAX_FRAME_BYTES=262144`, `
 
 ### 2.2 Transport, protocol, reverse dispatch, and state
 
-`ACPClient.run(prompt: str) -> ACPCompletion` performs the following typed calls in order: `initialize`, strict supported-release `_meta.mcpServers` validation, `session/new` with canonical `cwd` and honest `mcpServers: []`, review PID proof when mode is review, final PID proof immediately before `session/prompt`, one prompt, update projection, and terminal stop mapping. It sends integer protocol version 1 only. It accepts optional absent `agentCapabilities`, never accepts a `capabilities` alias, recognizes `max_turn_requests`, and validates incoming RequestId as integer/string/null (`integer`, `string`, or `null`) without coercion. The metadata gate requires a non-null `_meta` object with exactly named `mcpServers`, an array of at most 64 bounded official stdio/http/sse objects, and no unknown per-entry keys; absent/null/wrong-type/renamed/truncated/oversize/schema-drift metadata is `ACP_POLICY_ERROR` before `session/new`. Exact self `grokbuild-subagent` fails; lookalikes and unrelated names pass. The gate is enabled only for the allowlisted macOS/Grok/image/profile tuple.
+`ACPTransport(stdin: BinaryIO, stdout: BinaryIO, *, child_deadline: float, host_deadline: float) -> None` owns only ACP pipes and bounded framing. `ACPClient(transport: ACPTransport, *, mode: Literal["review", "task"], root: str, state: LockedState, cancellation: CancellationToken, child_deadline: float, host_deadline: float, sandbox_probe: Callable[..., None]) -> None` receives exact dependencies from the runner. `ACPClient.run(prompt: str) -> ACPTurn` performs the following typed calls in order: `initialize`, opaque bounded `_meta` recording/ignore, `session/new` with canonical `cwd` and honest `mcpServers: []`, review PID proof when mode is review, final PID proof immediately before `session/prompt`, one prompt, update projection, and terminal stop mapping. It sends integer protocol version 1 only. It accepts optional absent `agentCapabilities`, never accepts a `capabilities` alias, recognizes `max_turn_requests`, and validates incoming RequestId as integer/string/null (`integer`, `string`, or `null`) without coercion. No InitializeResponse `_meta` shape, entry name, or MCP metadata is a correctness gate. The inherited child marker and `bridge.server` executable guard are the only recursion proof.
 
-The reader uses bounded chunks and enqueues records; it never invokes a user callback directly. The dispatcher catches exceptions, records one primary failure, wakes all waiters, and begins the independent shutdown path. For `session/request_permission`, a non-null ID receives the exact cancelled outcome and is removed once; a null ID receives exactly one per-frame JSON-RPC 2.0 Invalid Request `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}` and is not tracked. For an unknown request with a non-null ID, send one `-32601` response and remove it before failing. For a null unknown request, send the same per-frame `-32600 Invalid Request` object; repeated null frames are each handled independently, are not cross-frame deduplicated, and no cross-frame deduplication is claimed. Unknown notifications, update variants, optional fields, and unrelated `_meta` keys are bounded-recorded and ignored regardless of prefix; the gated recursion key is validated. Runner-to-wire fixtures cover exact self, lookalike, unrelated, empty, absent, null, wrong-type, oversize list/name, renamed key, truncated item, and schema drift metadata, plus repeated null permission/unknown frames and response/cancel races.
+The reader uses bounded chunks and enqueues records; it never invokes a user callback directly. The dispatcher catches exceptions, records one primary failure, wakes all waiters, and begins the independent shutdown path. For `session/request_permission`, a non-null ID receives the exact cancelled outcome and is removed once; a null ID receives exactly one per-frame JSON-RPC 2.0 Invalid Request `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}` and is not tracked. For an unknown request with a non-null ID, send one `-32601` response and remove it before failing. For a null unknown request, send the same per-frame `-32600 Invalid Request` object; repeated null frames are each handled independently, are not cross-frame deduplicated, and no cross-frame deduplication is claimed. Unknown notifications, update variants, optional fields, and every `_meta` key are bounded-recorded and ignored regardless of prefix or vendor. Runner-to-wire fixtures cover opaque absent/null/object `_meta`, arbitrary `mcpServers` values, repeated null permission/unknown frames, and response/cancel races. Marker/bridge-server fixtures cover normal top-level initialize/list/call, guarded initialize/list/call status 78 with no response, child marker inheritance, unrelated fake-server reachability, alternate-name self rejection, and parent marker non-leakage.
 
 Use the design's exact `SessionState` table and `LockedState.transition`, including `FAILED -> CANCELLING | CLOSING`. Test every legal and illegal edge, immutable terminal outcome, independent exactly-once `shutdown_started`, duplicate terminal frame, permission/prompt race, EOF/cancel race, and close idempotence. A reader or dispatcher thread exception must produce a bounded typed result, never a 240-second waiter timeout.
 
@@ -241,7 +250,7 @@ if rc not in (0, 1):
     raise SandboxProofError("invalid sandbox_check return")
 ~~~
 
-`proc_pidinfo(pid, 3, 0, buffer, 136)` must return 136 and `proc_pidpath` must resolve the exact allowlisted image and SHA-256. The host tuple must match macOS product 26.5.2/build 25F84/arm64, Grok `grok 0.2.93 (f00f96316d4b) [stable]`, sandbox dylib stub 2680.120.12, the exact `sandbox_check` ABI/constants, proc layout, and profile-guide path/hash recorded in Global rules. Any missing symbol, future non-empty Grok version, changed symlink/target/hash, OS product/build/architecture, dylib/ABI/constant/layout, profile fingerprint, invalid return, `EINVAL`, short read, exit, identity change, or path change maps to `ACP_SANDBOX_ERROR` before prompt.
+`proc_pidinfo(pid, 3, 0, buffer, 136)` must return 136 and `proc_pidpath` must resolve the exact allowlisted image and SHA-256. The host tuple must match macOS product 26.5.2/build 25F84/arm64, Grok `grok 0.2.93 (f00f96316d4b) [stable]`, the exported sandbox dylib symbol, exact `sandbox_check` ABI/constants, proc layout, and profile-guide path/hash recorded in Global rules. The allowlist test iterates every named SHA-256 (resolved image, control path, profile guide), asserts `[0-9a-f]{64}`, computes the installed file hash, and requires equality. Any missing symbol, future non-empty Grok version, changed symlink/target/hash, OS product/build/architecture, dylib/ABI/constant/layout, profile fingerprint, invalid return, `EINVAL`, short read, exit, identity change, or path change maps to `ACP_SANDBOX_ERROR` before prompt.
 
 `prove_review_sandbox(process, root, deadline)` canonicalizes and rejects all writable exceptions, requires existing root/descendant-directory/descendant-file and `/Applications/ChatGPT.app/Contents/Resources/codex` control paths, polls at most 10 seconds, requires two complete passing sets for the same `(pid, ppid, start_sec, start_usec, comm, image_path)`, and repeats a complete set immediately before writing prompt. Each set also requires `sandbox_check(pid, NULL, 0) == 1`; a first-set 0 is an initialization race. Checks are reads 0, every listed leaf write 1, `~/.grok` and `/private/tmp` write 0. The profile guide path/hash is checked against the allowlist separately. It never opens or parses the global event log. Task has a separate host-level unsandboxed control and is not silently accepted when inherited Seatbelt contamination is detected.
 
@@ -251,15 +260,19 @@ Tests include a valid exact tuple, initialization race, future non-empty version
 
 Implement one `runner.execute(mode, tool_input, token)` control flow with all phase variables initialized before `try` and a single primary-failure slot. At entry set `start`, `child_deadline=start+240`, and `host_deadline=start+300`. The phase order is parse input, canonicalize/validate root, create private run, bounded version probe, Git-before, spawn ACP child and start stderr drain, initialize/metadata gate/session/new, sandbox proof, prompt, collect terminal response, Git-after, ordered cancellation if needed, bounded finalizer, bounded result/provenance writes, and safe serialization. Every phase has injected failure tests. Any post-spawn exception cancels and reaps. Child/protocol work stops at `child_deadline`; `client.close`, cancellation/grace, TERM/KILL/reap, joins, private writes, and serialization consume only the remaining `host_deadline`, with no fresh timeout. A finalizer error never replaces the primary error.
 
+The runner's composition test asserts the exact `ACPTurn(stop_reason, final_message, event_summaries)` fields, `ACPClient.run(prompt: str) -> ACPTurn` annotation, and the absence of any Git field on `ACPTurn`; it spies that `Git-after` and `derive_delta` execute before the runner constructs `ACPCompletion(..., changed_files=...)`.
+
 Git snapshots call these commands exactly once per before/after snapshot:
 
 ~~~text
 git status --porcelain=v1 -z --untracked-files=all
-git diff --name-status -z --find-renames --find-copies HEAD --
+git diff --name-status -z --find-renames HEAD --
 git ls-files --stage -z --cached
 ~~~
 
-Parse NUL bytes into a `GitEntry` map with raw path bytes, index/worktree status, source/destination for rename/copy, conflict status, HEAD, bounded worktree content identity, and index blob/mode/stage identity. Status parses `XY path`; rename/copy status and diff records consume source then destination and emit destination; unmerged statuses map to `conflict`; `git ls-files --stage` parses `mode SP oid SP stage TAB path NUL`. Quotes/newlines are raw bytes. For every path union, bounded `os.lstat` and raw-byte reads hash regular files (8 KiB chunks, max `MAX_GIT_FILE_BYTES=16777216`), symlink target bytes, or a mode marker; total snapshot work is capped by `MAX_GIT_SNAPSHOT_BYTES=67108864` and `MAX_CHANGED_FILES=1024`. Compare before and after status/name-status, worktree hash/mode/size, and index OID/mode/stage so same-status content/index changes are detected and preexisting dirt excluded. Emit `added|modified|deleted|renamed|copied|conflict|untracked`, emit destination for rename/copy, and fail closed with `ACP_PROTOCOL_ERROR` for non-UTF8 public paths while retaining raw bytes privately. Tests spy that each named command runs once per snapshot and cover staged, unstaged, untracked, deleted, rename, copy, conflict, quoted, non-UTF8-private, preexisting, same-status worktree, and same-status index changes. Acceptance unchanged proof stores and compares these content-sensitive identities, not status alone.
+Parse NUL bytes into a `GitEntry` map with raw path bytes, index/worktree status, rename source bytes, conflict status, HEAD, bounded worktree content identity, and `index_stages: tuple[tuple[int, bytes, bytes], ...]` sorted by stage. Status records parse `XY SP path NUL`; status rename/copy records consume destination then source (`XY SP destination NUL source NUL`), while diff name-status rename records consume source then destination (`Rddd NUL source NUL destination NUL`). The command does not request copy detection. If repository configuration nevertheless yields a raw `C` record, normalize it to `added` when the destination has an index entry and `untracked` otherwise; never emit `copied` and never promise copy detection. Unmerged statuses map to `conflict`; `git ls-files --stage` parses `mode SP oid SP stage TAB path NUL` and retains every stage 1/2/3 tuple. Quotes/newlines are raw bytes. For every path union, bounded `os.lstat` and raw-byte reads hash regular files (8 KiB chunks, max `MAX_GIT_FILE_BYTES=16777216`), symlink target bytes, or a mode marker; total snapshot work is capped by `MAX_GIT_SNAPSHOT_BYTES=67108864` and `MAX_CHANGED_FILES=1024`. Compare before and after status/name-status, worktree hash/mode/size, and the complete ordered stage tuples so same-status content/index changes and conflict-stage changes are detected and preexisting dirt excluded. Emit exactly `added|modified|deleted|renamed|conflict|untracked`, emit the destination for renames, and fail closed with `ACP_PROTOCOL_ERROR` for non-UTF8 public paths while retaining raw bytes privately. Acceptance unchanged proof stores and compares these content-sensitive identities, not status alone.
+
+The tests use captured raw command bytes: status rename `b"R  new name.txt\\x00old name.txt\\x00"`; diff rename `b"R100\\x00old name.txt\\x00new name.txt\\x00"`; conflict stages `b"100644 df967b96a579e45a18b8251732d16804b2e56a55 1\\tconflict.txt\\x00100644 ba2906d0666cf726c7eaadd2cd3db615dedfdf3a 2\\tconflict.txt\\x00100644 2299c37978265a95cbe835a4b0f0bbf15aad5549 3\\tconflict.txt\\x00"`; same-status content `b" M same.txt\\x00"` with changed file bytes; same-status index with unchanged status and changed ordered stage tuple; quoted/newline `b"?? line\\nname.txt\\x00"`; and non-UTF8 `b"?? bad-\\xff.txt\\x00"`. Tests assert both raw rename orderings, preserve stages 1/2/3, detect same-status content/index changes, retain quoted bytes, and fail public projection on non-UTF8 bytes. There are no copy-specific commands or copy-specific public tests.
 
 ### 2.5 Ordered cancellation, bounds, and finalization
 
@@ -269,19 +282,19 @@ Parse NUL bytes into a `GitEntry` map with raw path bytes, index/worktree status
 cancel_frame = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}}
 ~~~
 
-Production uses the `session_id` string returned by `session/new`, and `session-001` is fixture-only. The fake peer returns a non-default `session-9f3c` in one fixture and tests assert that both prompt and cancel use it. It then answers/removes all pending non-null permission IDs with the cancelled outcome, emits the exact per-frame null-ID `-32600 Invalid Request` for a null permission, waits `min(5, remaining_host_time)` for protocol grace, and lets the runner TERM, wait `min(5, remaining_host_time)`, KILL, reap, close pipes, and join every thread. A response that wins first commits `terminal_outcome=completed` and suppresses cancellation; a later response cannot alter a cancellation, failure, or timeout winner. Tests assert ordering and exactly once for `session/cancel`, each permission response/removal, and final reap across cancellation before/after response, permission, disconnect, repeated cancellation, timeout, unknown reverse request, and dispatcher exception.
+Production uses the `session_id` string returned by `session/new`, and `session-001` is fixture-only. The fake peer returns a non-default `session-9f3c` in one fixture and tests assert that both prompt and cancel use it. It then answers/removes all pending non-null permission IDs with the cancelled outcome, emits the exact per-frame null-ID `-32600 Invalid Request` for a null permission, and waits `min(5, remaining_host_time)` for protocol grace. Task 1 stops at this ACP boundary. Task 2 `tests/test_runner.py` owns every process assertion: after protocol grace, runner TERM, clipped TERM wait, KILL, reap, pipe close, and thread joins occur in that order. A response that wins first commits `terminal_outcome=completed` and suppresses cancellation; a later response cannot alter a cancellation, failure, or timeout winner. Tests assert ordering and exactly once for `session/cancel`, each permission response/removal, and final process cleanup across cancellation before/after response, permission, disconnect, repeated cancellation, timeout, unknown reverse request, and dispatcher exception.
 
 Start stderr draining at `Popen` return, before any ACP wait. Bounded frame/transcript/stderr queues signal overflow immediately. Use `child_deadline=start+240` for child/version/protocol work and `host_deadline=start+300` for cancellation/grace, TERM/KILL/reap, joins, and artifacts. Closing pipes unblocks a peer that never closes; the finalizer joins reader/dispatcher/stderr threads before it returns and cannot run past `host_deadline`. Tests cover no-newline overflow, pipe-fill-before-response, never-close stderr, reader join, timeout, EOF, child exit, TERM/KILL/reap, post-spawn exceptions, clipped grace, and a child that attempts to consume the cleanup reserve.
 
 ### 2.6 Server, smoke script, fixture, and policy ownership
 
-`server.py` retains exactly two MCP descriptors and maps host cancellation, disconnect, and EOF to the callback-only token. It never starts a second approval flow. `scripts/mcp_smoke.py` is rewritten to run the ACP fake-peer MCP smoke test and report fields `transport`, `tools`, `approval_metadata`, `acp_session`, `outcome`, and `safe_artifacts`; it no longer patches a plain child. Delete `tests/fixtures/fake_grok.py`; all tests import `tests/fixtures/fake_grok_acp.py`.
+`server.py` retains exactly two MCP descriptors and maps host cancellation, disconnect, and EOF to the callback-only token. At startup, before reading stdin or serving `initialize`, `tools/list`, or `tools/call`, it checks for `GROKBUILD_SUBAGENT_CHILD` in `os.environ`; if present it writes exactly `ACP_POLICY_ERROR: bridge disabled in Grok ACP child\\n` to stderr, writes no stdout/JSON, returns exit status `78`, and never starts MCP. The runner creates `child_env = os.environ.copy()`, sets only `GROKBUILD_SUBAGENT_CHILD=1` for the Grok ACP child, and passes it to `Popen(env=child_env)` without mutating the parent. The top-level Codex server has no marker and works normally. Any self MCP configured under an alternate name still invokes the same executable guard and exits 78; an unrelated fake MCP remains reachable because no global server/capability filter exists. Tests cover normal top-level initialize/list/call, guarded initialize/list/call EOF/status 78, child marker inheritance, unrelated fake reachability, alternate-name self rejection, and parent marker non-leakage. It never starts a second approval flow. `scripts/mcp_smoke.py` is rewritten to run the ACP fake-peer MCP smoke test and report fields `transport`, `tools`, `approval_metadata`, `acp_session`, `outcome`, and `safe_artifacts`; it no longer patches a plain child. Delete `tests/fixtures/fake_grok.py`; all tests import `tests/fixtures/fake_grok_acp.py`.
 
 `check_plugin_policy.py` parses Python with `ast` and inspects tokenized string/list literals. Its forbidden set contains exact `--allow`, `--permission-mode`, `--sandbox`, `--tools`, `--disallowed-tools`, `--deny`, `--disable-web-search`, `--no-memory`, `--no-subagents`, `--max-turns`, and `--max-turn-requests`. It accepts `--always-approve` and does not use substring matching. Separate AST name checks reject the removed `build_prompt`, `parse_report`, `Report`, and five-header constants after cutover. Tests include `--allow` versus `--always-approve`, every forbidden token, lookalikes, and source deletion.
 
 ### 2.7 Atomic cutover tests and commit
 
-Run red tests for the new runner/server contracts against the old runtime, then implement all sections above without committing. The cutover must delete the old prompt/parser/report/argv paths from `contracts.py`/`runner.py`, remove the old fake fixture, migrate all imports and tests, and update README/docs/policy/smoke in the same commit. No intermediate state may be pushed or selected.
+Run red tests for the new runner/server contracts against the old runtime, then implement all sections above without committing. The cutover must delete the old prompt/parser/report/argv paths from `plugins/grokbuild-subagent/bridge/contracts.py` and `plugins/grokbuild-subagent/bridge/runner.py`, remove `plugins/grokbuild-subagent/tests/fixtures/fake_grok.py`, migrate every import/test in the exact ownership list, update `plugins/grokbuild-subagent/README.md`, `plugins/grokbuild-subagent/scripts/mcp_smoke.py`, `plugins/grokbuild-subagent/scripts/check_plugin_policy.py`, `plugins/grokbuild-subagent/.mcp.json`, `plugins/grokbuild-subagent/.codex-plugin/plugin.json`, and the listed tests/fixtures in the same commit. The two authoritative ACP design/plan docs are not cutover files. No intermediate state may be pushed or selected.
 
 Run the complete gate:
 
@@ -308,7 +321,7 @@ This task changes no production code. It is accepted only after Task 2's commit 
 
 ### 3.1 Private evidence snapshots
 
-Create `/private/tmp/grokbuild-subagent-sdd/acp-acceptance/{run_id}` mode 0700, where `run_id` is a bounded coordinator-generated identifier. The coordinator owns `base.json`, `plugin-before.json`, `plugin-after.json`, `primary-before.json`, `primary-after.json`, `remote-before.txt`, `remote-after.txt`, `tps-before.txt`, `tps-after.txt`, `approval-transcript.jsonl`, `live-review.json`, `live-task.json`, `schema-validation.log`, and `final-report.md`. The remediation writer owns `/private/tmp/grokbuild-subagent-sdd/acp-plan-remediation-report.md`; neither report is committed.
+Create `/private/tmp/grokbuild-subagent-sdd/acp-acceptance/{run_id}` mode 0700, where `run_id` is a bounded coordinator-generated identifier. The coordinator owns `base.json`, `plugin-before.json`, `plugin-after.json`, `primary-before.json`, `primary-after.json`, `remote-before.txt`, `remote-after.txt`, `tps-before.txt`, `tps-after.txt`, `approval-transcript.jsonl`, `live-review.json`, `live-task.json`, `schema-validation.log`, and `final-report.md`. The remediation writer owns `/private/tmp/grokbuild-subagent-sdd/acp-plan-remediation-round3-report.md`; neither report is committed.
 
 For each plugin, primary, and TPS root run exactly these commands and store command, UTC time, exit code, stdout byte count, stderr byte count, and SHA-256:
 
@@ -351,7 +364,33 @@ The top-level coordinator invokes exactly one native `grok_task`; no nested work
 
 Live review uses an operator-owned existing repository whose canonical path is outside `~/.grok`, `/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `/private/var/folders`, and `/var/folders`. Prove the child PID sandbox before prompt and again at the prompt write boundary; record zero outer approvals, no reverse permission prompt, structured ACP completion, fixed labels, safe artifacts, and identical Git before/after.
 
-Live task uses a clean linked worktree. Record exactly one outer approval event, ACP completion, real inspect/edit/shell/test activity, independently derived Git changed files, private artifacts, unchanged primary checkout, clean plugin checkout, no remote, and unchanged TPS. Record the task unsandboxed control separately; do not claim review proof from task or from a Codex-sandboxed host. Remote web/MCP side effects remain a documented limitation.
+Live task uses exact operator-owned non-temp roots `/Users/andrewgordon/Projects/grokbuild-acp-live-primary` and `/Users/andrewgordon/Projects/grokbuild-acp-live-linked`. The operator must explicitly authorize creation; the plugin never creates, removes, or manages these paths. Before the one top-level approval, the operator runs:
+
+~~~text
+test ! -e /Users/andrewgordon/Projects/grokbuild-acp-live-primary
+test ! -e /Users/andrewgordon/Projects/grokbuild-acp-live-linked
+mkdir /Users/andrewgordon/Projects/grokbuild-acp-live-primary
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary init --initial-branch=main
+printf 'VALUE=before\\n' > /Users/andrewgordon/Projects/grokbuild-acp-live-primary/target.txt
+printf '%s\\n' 'from pathlib import Path' 'first = Path("target.txt").read_text(encoding="utf-8").splitlines()[0]' 'assert first == "VALUE=after", first' 'print("verify: PASS")' > /Users/andrewgordon/Projects/grokbuild-acp-live-primary/verify.py
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary add target.txt verify.py
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary -c user.name=ACP-Live-Fixture -c user.email=acp-live-fixture@example.invalid commit -m 'seed ACP live fixture'
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary worktree add --detach /Users/andrewgordon/Projects/grokbuild-acp-live-linked HEAD
+test -z "$(git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked status --porcelain=v1 -z --untracked-files=all)"
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary rev-parse --show-toplevel
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked rev-parse --show-toplevel
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary rev-parse HEAD
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked rev-parse HEAD
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary status --porcelain=v1 -z --untracked-files=all
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked status --porcelain=v1 -z --untracked-files=all
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary remote -v
+git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked remote -v
+/opt/homebrew/bin/python3 -c 'import hashlib, pathlib; print("primary-target", hashlib.sha256(pathlib.Path("/Users/andrewgordon/Projects/grokbuild-acp-live-primary/target.txt").read_bytes()).hexdigest()); print("linked-target", hashlib.sha256(pathlib.Path("/Users/andrewgordon/Projects/grokbuild-acp-live-linked/target.txt").read_bytes()).hexdigest()); print("verify", hashlib.sha256(pathlib.Path("/Users/andrewgordon/Projects/grokbuild-acp-live-primary/verify.py").read_bytes()).hexdigest())'
+~~~
+
+The coordinator records `/private/tmp/grokbuild-subagent-sdd/acp-acceptance/{run_id}/base.json` before approval with exact fields: `primary_root` and `task_worktree_root` are the literal paths above; `primary_head` and `task_worktree_head` match `[0-9a-f]{40}`; `primary_status_sha256`, `task_worktree_status_sha256`, `primary_remote_sha256`, and `task_worktree_remote_sha256` match `[0-9a-f]{64}`; `files` contains `target.txt` and `verify.py` entries with root, path, SHA-256, mode, and size; `task_prompt` is the exact prompt below plus `task_prompt_sha256` matching `[0-9a-f]{64}`; `expected_mutation` is `{path: "target.txt", before_first_line: "VALUE=before", after_first_line: "VALUE=after", expected_after_sha256: "string matching [0-9a-f]{64}"}`; `approval_event` contains stable sequence, timestamp, and call ID; `cleanup` is `{owner: "operator", automatic: false, review_required: true}`. The plugin writes none of these setup fields and never manages the roots.
+
+The exact task prompt is: `Inspect target.txt and verify.py. Use shell to change only the first line of target.txt to VALUE=after. Run /opt/homebrew/bin/python3 verify.py. Return the result through structured ACP completion; do not emit a prose schema.` After completion, the operator runs `/opt/homebrew/bin/python3 /Users/andrewgordon/Projects/grokbuild-acp-live-linked/verify.py` and requires exit 0 plus `verify: PASS`; requires linked `git status --porcelain=v1 -z --untracked-files=all` to contain exactly `target.txt`, whose bytes are exactly `VALUE=after\\n` and whose SHA-256 equals `expected_mutation.expected_after_sha256`; requires linked `git diff --name-only --` to contain only `target.txt`; and requires primary status, HEAD, `target.txt` bytes/hash, `verify.py` bytes/hash, and remotes to equal `base.json`. Evidence must show approval event 1 precedes provenance `spawn_started_at` event 2, no inner permission request occurred, and public artifacts are safe private paths only. The operator owns cleanup and must not remove either root before review; after review, the operator may run `git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary worktree remove /Users/andrewgordon/Projects/grokbuild-acp-live-linked` and remove the primary directory manually. Record the task unsandboxed control separately; do not claim review proof from task or from a Codex-sandboxed host. Remote web/MCP side effects remain a documented limitation.
 
 ### 3.4 Final verification and report
 
@@ -383,7 +422,7 @@ Required output fields are `protocolVersion_type=integer`, `requestId_types=null
 - [ ] Dispatcher catches callback failures, removes non-null reverse IDs exactly once, emits per-frame null-ID `-32600` errors, wakes all waiters, and starts independent shutdown.
 - [ ] Token has no signal/process-group behavior; exact cancellation notification precedes TERM/KILL/reap for failed/timeout/cancelled winners and is suppressed for completed.
 - [ ] Complete suite gates every commit/task boundary; Task 1 is isolated and Task 2 is the single atomic cutover owning Git/contracts/sanitization and fake fixture.
-- [ ] Protocol version/capabilities/RequestId/stop reason/MCP shapes match official v1; supported-release `_meta.mcpServers` is strict and fail-closed while unrelated extensions are ignored safely.
+- [ ] Protocol version/capabilities/RequestId/stop reason/MCP request fields match official v1; InitializeResponse `_meta` is opaque bounded/private/ignored, while inherited-marker recursion guard tests fail closed without filtering unrelated extensions or capabilities.
 - [ ] Chunked framing, stderr drain, separate child/host deadlines, clipped grace, joins, phase-injection, content-sensitive Git before/after, fixed labels, and secret-safe bounds have explicit tests.
 - [ ] Approval evidence has a real top-level source/order or reports BLOCKED; no nested worker satisfies it.
 - [ ] Plugin, primary, remote, and TPS snapshots compare before/after; acceptance evidence is private and uncommitted.
