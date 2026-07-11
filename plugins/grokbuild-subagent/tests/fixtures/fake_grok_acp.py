@@ -144,7 +144,10 @@ def main() -> int:
             "method": "session/update",
             "params": {
                 "sessionId": SESSION_ID,
-                "update": {"sessionUpdate": "plan", "entries": [{"title": "private"}]},
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [{"content": "private", "priority": "low", "status": "pending"}],
+                },
             },
         })
         send({
@@ -152,7 +155,7 @@ def main() -> int:
             "method": "session/update",
             "params": {
                 "sessionId": SESSION_ID,
-                "update": {"sessionUpdate": "tool_call_update", "toolCallUpdate": {"status": "failed"}},
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "status": "failed"},
             },
         })
         send({
@@ -160,11 +163,25 @@ def main() -> int:
             "method": "session/update",
             "params": {
                 "sessionId": SESSION_ID,
-                "update": {"sessionUpdate": "agent_message_chunk", "content": [
-                    {"type": "image", "data": "private"},
-                    {"type": "text", "text": "safe"},
-                ]},
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "safe"}},
             },
+        })
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+        sys.stdin.buffer.read()
+        return 0
+    if MODE in {"malformed_tool_call", "malformed_tool_update", "malformed_plan", "malformed_content"}:
+        if MODE == "malformed_tool_call":
+            update = {"sessionUpdate": "tool_call", "status": "pending"}
+        elif MODE == "malformed_tool_update":
+            update = {"sessionUpdate": "tool_call_update", "status": "completed"}
+        elif MODE == "malformed_plan":
+            update = {"sessionUpdate": "plan", "entries": [{"content": "private"}]}
+        else:
+            update = {"sessionUpdate": "agent_message_chunk", "content": [{"type": "text", "text": "safe"}]}
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": SESSION_ID, "update": update},
         })
         send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
         sys.stdin.buffer.read()
@@ -181,15 +198,27 @@ def main() -> int:
         send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
         sys.stdin.buffer.read()
         return 0
-    if MODE == "invalid_tool_status":
+    if MODE in {"invalid_tool_status", "explicit_unknown_status"}:
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
                 "sessionId": SESSION_ID,
-                "update": {"sessionUpdate": "tool_call", "status": "not-official"},
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tool-1",
+                    "title": "Reading configuration file",
+                    "status": "not-official" if MODE == "invalid_tool_status" else "unknown",
+                },
             },
         })
+        if MODE == "explicit_unknown_status":
+            send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+            sys.stdin.buffer.read()
+        return 0
+    if MODE == "invalid_stop_reason":
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "invented"}})
+        sys.stdin.buffer.read()
         return 0
     if MODE == "bad_bool_id":
         send({"jsonrpc": "2.0", "id": True, "result": {"stopReason": "end_turn"}})
@@ -228,7 +257,13 @@ def main() -> int:
         "method": "session/update",
         "params": {
             "sessionId": SESSION_ID,
-            "update": {"sessionUpdate": "tool_call", "status": "completed"},
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-1",
+                "title": "Reading configuration file",
+                "kind": "read",
+                "status": "completed",
+            },
         },
     })
     send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})

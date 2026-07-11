@@ -218,9 +218,25 @@ class ACPClientTests(unittest.TestCase):
         self.assert_process_stopped(process)
 
     def test_invalid_tool_status_is_protocol_error(self) -> None:
-        process, transport = self.spawn("invalid_tool_status")
+        for mode in ("invalid_tool_status", "explicit_unknown_status"):
+            process, transport = self.spawn(mode)
+            with self.assertRaises(self.acp.ACPError) as raised:
+                self.client(process, transport, mode=mode).run("inspect target")
+            self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+            self.assert_process_stopped(process)
+
+    def test_malformed_known_updates_are_protocol_errors(self) -> None:
+        for mode in ("malformed_tool_call", "malformed_tool_update", "malformed_plan", "malformed_content"):
+            process, transport = self.spawn(mode)
+            with self.assertRaises(self.acp.ACPError) as raised:
+                self.client(process, transport, mode=mode).run("inspect target")
+            self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+            self.assert_process_stopped(process)
+
+    def test_unknown_stop_reason_is_protocol_error(self) -> None:
+        process, transport = self.spawn("invalid_stop_reason")
         with self.assertRaises(self.acp.ACPError) as raised:
-            self.client(process, transport, mode="invalid_tool_status").run("inspect target")
+            self.client(process, transport, mode="invalid_stop_reason").run("inspect target")
         self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
         self.assert_process_stopped(process)
 
@@ -408,6 +424,43 @@ class ACPClientTests(unittest.TestCase):
             ["initialize", "session/new", "session/cancel"],
         )
         self.assertFalse(any(frame.get("method") == "session/prompt" for frame in transport.sent))
+
+    def test_cancellation_winning_after_final_check_skips_prompt_send(self) -> None:
+        class RaceTransport(self.acp.ACPTransport):
+            def __init__(self) -> None:
+                self.sent: list[dict[str, object]] = []
+                self.responses: list[dict[str, object]] = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+        transport = RaceTransport()
+        client = self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 5)
+        original = client._raise_if_cancelled
+        checks = 0
+
+        def cancel_after_final_check() -> None:
+            nonlocal checks
+            original()
+            checks += 1
+            if checks == 3:
+                client.cancel()
+
+        client._raise_if_cancelled = cancel_after_final_check
+        with self.assertRaises(self.acp.ACPError) as raised:
+            client.run("inspect target")
+        self.assertEqual(raised.exception.code, "GROK_CANCELLED")
+        self.assertEqual(
+            [frame.get("method") for frame in transport.sent],
+            ["initialize", "session/new", "session/cancel"],
+        )
 
     def test_permission_post_cancel_overflow_keeps_output_overflow_precedence(self) -> None:
         overflow_error = self.acp.ACPError("OUTPUT_OVERFLOW", "post-permission bounded stream overflow")

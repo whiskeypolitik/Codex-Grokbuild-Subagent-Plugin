@@ -30,6 +30,9 @@ PROTOCOL_GRACE_SECONDS = 5.0
 TERM_GRACE_SECONDS = 5.0
 
 _STATUS_VALUES = frozenset({"pending", "in_progress", "completed", "failed"})
+_STOP_REASON_VALUES = frozenset({"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"})
+_PLAN_PRIORITY_VALUES = frozenset({"high", "medium", "low"})
+_PLAN_STATUS_VALUES = frozenset({"pending", "in_progress", "completed"})
 _PERMISSION_OPTION_KINDS = frozenset({"allow_once", "allow_always", "reject_once", "reject_always"})
 _ERROR_CODES = frozenset(
     {
@@ -375,6 +378,7 @@ class ACPClient:
         self._cancel_lock = threading.Lock()
         self._cancel_sent = False
         self._terminal_winner: str | None = None
+        self._prompt_send_active = False
         self._session_id: str | None = None
         self._reverse_ids: set[Any] = set()
         self._policy_error = False
@@ -406,12 +410,19 @@ class ACPClient:
                 self._cancel_event.set()
 
     def cancel(self) -> None:
-        with self._cancel_lock:
-            if self._terminal_winner == "success":
+        self._cancel_event.set()
+        # Cancellation callbacks must never block a transport send. If the
+        # prompt send owns lifecycle state, it will observe this event after
+        # its legitimate write and perform the one protocol cancel itself.
+        if not self._cancel_lock.acquire(blocking=False):
+            return
+        try:
+            if self._terminal_winner == "success" or self._prompt_send_active:
                 return
             if self._terminal_winner is None:
                 self._terminal_winner = "cancel"
-        self._cancel_event.set()
+        finally:
+            self._cancel_lock.release()
         self._request_cancel()
 
     def _send(self, message: dict[str, object]) -> None:
@@ -530,16 +541,18 @@ class ACPClient:
                     raise ACPError("OUTPUT_OVERFLOW", "final message exceeds its character bound")
                 self._message_parts.append(text)
         elif discriminator == "plan":
+            self._validate_plan_entries(update.get("entries"))
             self._add_event("plan", "unknown")
         elif discriminator in {"tool_call", "tool_call_update"}:
+            tool_call_id = update.get("toolCallId")
+            if not isinstance(tool_call_id, str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "tool call ID is invalid")
+            if discriminator == "tool_call" and not isinstance(update.get("title"), str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "tool call title is invalid")
             status: Any = update.get("status")
             if status is None:
-                nested = update.get("toolCall") if discriminator == "tool_call" else update.get("toolCallUpdate")
-                if isinstance(nested, dict):
-                    status = nested.get("status")
-            if status is None:
                 status = "unknown"
-            if status != "unknown" and status not in _STATUS_VALUES:
+            elif status not in _STATUS_VALUES:
                 raise ACPError("ACP_PROTOCOL_ERROR", "tool status is invalid")
             self._add_event("tool_call" if discriminator == "tool_call" else "tool_update", status)
         else:
@@ -564,26 +577,70 @@ class ACPClient:
                 raise ACPError("ACP_PROTOCOL_ERROR", "permission request option is invalid")
 
     @staticmethod
-    def _text_values(content: Any) -> tuple[str, ...]:
-        blocks = [content] if isinstance(content, dict) else content if isinstance(content, list) else None
-        if blocks is None:
+    def _validate_content_block(content: Any) -> None:
+        if not isinstance(content, dict):
             raise ACPError("ACP_PROTOCOL_ERROR", "message content is invalid")
-        values: list[str] = []
-        for block in blocks:
-            if not isinstance(block, dict):
-                raise ACPError("ACP_PROTOCOL_ERROR", "message content block is invalid")
-            if block.get("type") != "text":
-                continue
-            text = block.get("text")
-            if not isinstance(text, str):
+        block_type = content.get("type")
+        if block_type == "text":
+            if not isinstance(content.get("text"), str):
                 raise ACPError("ACP_PROTOCOL_ERROR", "text content is invalid")
-            values.append(text)
-        return tuple(values)
+        elif block_type in {"image", "audio"}:
+            if not isinstance(content.get("data"), str) or not isinstance(content.get("mimeType"), str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "media content is invalid")
+        elif block_type == "resource_link":
+            if not isinstance(content.get("name"), str) or not isinstance(content.get("uri"), str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "resource link content is invalid")
+        elif block_type == "resource":
+            if not isinstance(content.get("resource"), dict):
+                raise ACPError("ACP_PROTOCOL_ERROR", "embedded resource content is invalid")
+        else:
+            raise ACPError("ACP_PROTOCOL_ERROR", "message content block type is invalid")
+
+    @classmethod
+    def _text_values(cls, content: Any) -> tuple[str, ...]:
+        cls._validate_content_block(content)
+        if content.get("type") == "text":
+            return (content["text"],)
+        return ()
+
+    @staticmethod
+    def _validate_plan_entries(entries: Any) -> None:
+        if not isinstance(entries, list):
+            raise ACPError("ACP_PROTOCOL_ERROR", "plan entries are invalid")
+        for entry in entries:
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("content"), str)
+                or entry.get("priority") not in _PLAN_PRIORITY_VALUES
+                or entry.get("status") not in _PLAN_STATUS_VALUES
+            ):
+                raise ACPError("ACP_PROTOCOL_ERROR", "plan entry is invalid")
 
     def _add_event(self, kind: str, status: str) -> None:
         if len(self._events) >= MAX_EVENT_SUMMARIES:
             raise ACPError("OUTPUT_OVERFLOW", "event summary projection exceeds its bound")
         self._events.append(EventSummary(kind, status))
+
+    def _send_prompt(self, session_id: str, prompt: str) -> None:
+        message = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
+        }
+        with self._cancel_lock:
+            if self._terminal_winner == "cancel" or self._cancel_event.is_set():
+                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+            self._prompt_send_active = True
+            try:
+                self._send(message)
+            finally:
+                self._prompt_send_active = False
+            if self._cancel_event.is_set() and self._terminal_winner != "success":
+                self._terminal_winner = "cancel"
+        if self._terminal_winner == "cancel":
+            self._request_cancel()
+            raise ACPError("GROK_CANCELLED", "ACP call cancelled")
 
     def run(self, prompt: str) -> ACPTurn:
         if not isinstance(prompt, str) or not prompt or "\x00" in prompt:
@@ -638,15 +695,10 @@ class ACPClient:
             self._raise_if_cancelled()
             self._sandbox_checkpoint("before_prompt")
             self._raise_if_cancelled()
-            self._send({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "session/prompt",
-                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
-            })
+            self._send_prompt(session_id, prompt)
             response = self._receive_until_response(3)
             stop_reason = response["result"].get("stopReason")
-            if not isinstance(stop_reason, str) or not stop_reason:
+            if not isinstance(stop_reason, str) or stop_reason not in _STOP_REASON_VALUES:
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP stop reason is invalid")
             if self._policy_error:
                 raise ACPError("ACP_POLICY_ERROR", "ACP permission request is not allowed")
