@@ -44,7 +44,10 @@ class PluginMetadataTests(unittest.TestCase):
             {"name", "version", "description", "author", "interface", "mcpServers"},
         )
         self.assertEqual(manifest["name"], "grokbuild-subagent")
-        self.assertRegex(manifest["version"], r"^\d+\.\d+\.\d+$")
+        self.assertRegex(
+            manifest["version"],
+            r"^\d+\.\d+\.\d+(?:\+codex\.[A-Za-z0-9_.-]+)?$",
+        )
         self.assertTrue(manifest["description"].strip())
         self.assertEqual(set(manifest["author"]), {"name"})
         self.assertEqual(manifest["author"]["name"], "Andrew Gordon")

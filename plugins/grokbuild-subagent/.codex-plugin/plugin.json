@@ -1,6 +1,6 @@
 {
   "name": "grokbuild-subagent",
-  "version": "0.1.0",
+  "version": "0.1.0+codex.20260711022758",
   "description": "Delegate trusted review and implementation work to the local GrokBuild CLI.",
   "author": {
     "name": "Andrew Gordon"
@@ -11,8 +11,14 @@
     "longDescription": "GrokBuild Subagent gives Codex a local bridge for read-only reviews and approved implementation tasks.",
     "developerName": "Andrew Gordon",
     "category": "Productivity",
-    "capabilities": ["Review", "Write"],
-    "defaultPrompt": ["Ask GrokBuild to review this repository.", "Ask GrokBuild to implement a bounded task."]
+    "capabilities": [
+      "Review",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Ask GrokBuild to review this repository.",
+      "Ask GrokBuild to implement a bounded task."
+    ]
   },
   "mcpServers": "./.mcp.json"
 }
