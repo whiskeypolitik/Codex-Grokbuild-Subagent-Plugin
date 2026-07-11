@@ -26,11 +26,15 @@ Use the official ACP v1 schema commit
   Review sets GROK_SANDBOX=read-only; task removes inherited GROK_SANDBOX.
   Both pass GROKBUILD_SUBAGENT_CHILD=1 only in the child environment overlay.
   No tool filters, capability disablers, or turn cap are added.
-- Review performs the practical PID-bound sandbox check described in the
-  design before prompt and rejects the known fail-open warning. Missing or
-  invalid sandbox_check results are ACP_SANDBOX_ERROR. Task starts only from
-  a canonical clean linked worktree. No host, executable, image,
-  profile-guide, or release fingerprint table is maintained.
+- Review requires a canonical Git worktree top level (it need not be clean),
+  chooses the first existing regular tracked file by raw-byte order from one
+  bounded `git ls-files -z --cached` result, and fails `INVALID_ROOT` for a
+  non-Git/subdirectory/empty root or no probe file. It performs the exact
+  three PID-bound sandbox checks described in the design and rejects the known
+  fail-open warning. Missing or invalid sandbox-check results are
+  `ACP_SANDBOX_ERROR`. Task starts only from a canonical clean linked
+  worktree. No host, executable, image, profile-guide, or release fingerprint
+  table is maintained.
 - Child work stops at start+240 seconds. The host deadline is start+300
   seconds. Cleanup clips each five-second protocol and TERM grace to the
   remaining host time, then KILLs if necessary and reaps.
@@ -38,11 +42,29 @@ Use the official ACP v1 schema commit
   results contain only bounded final text, fixed protocol-derived event
   summaries, changed paths for task, and safe artifact paths.
 - Changed paths come only from bounded
-  git status --porcelain=v1 -z --untracked-files=all after the task. Parse
+  `git status --porcelain=v1 -z --untracked-files=all` after the task. Parse
   NUL-delimited paths safely; a rename may expose only its destination.
-  Review returns no changed files and checks status before/after for an
-  obvious mutation. Do not create content/index identity maps or extra
+  Review captures the exact bounded status bytes before spawn and after
+  cleanup and compares them byte-for-byte as a secondary mutation check;
+  sandbox evidence remains primary. Review returns no changed files only when
+  those bytes match. Do not create content/index identity maps or extra
   provenance records.
+- Every ACP frame contains `"jsonrpc":"2.0"`. Use exact fixtures for
+  initialize (request ID 1, integer protocolVersion 1), session/new (request
+  ID 2, canonical cwd, `additionalDirectories: []`, `mcpServers: []`),
+  session/prompt (request ID 3, the returned session ID, and exactly
+  `prompt: [{"type":"text","text": prompt}]`), session/update, and
+  session/cancel. Echo response IDs exactly; accept only null/int64/string
+  IDs and reject booleans, fractional numbers, and out-of-range integers.
+  Require the initialize response protocolVersion to equal integer 1.
+- Map `agent_message_chunk` and `plan` to fixed-status `unknown` summaries;
+  copy tool status only from `pending|in_progress|completed|failed` (missing
+  or null becomes `unknown`); and build final_message only by bounded
+  concatenation of text in `agent_message_chunk` content. Never expose titles,
+  plan entries, paths, arguments, rawInput, or rawOutput. A reverse
+  `session/request_permission` gets one legal cancelled result with the exact
+  request ID, one session/cancel, bounded post-cancel updates, then public
+  `ACP_POLICY_ERROR`.
 - Failure codes are INVALID_INPUT, INVALID_ROOT, INVALID_WORKTREE,
   ARTIFACT_ERROR, GROK_EXEC_ERROR, GROK_TIMEOUT, GROK_CANCELLED,
   GROK_EXIT_ERROR, ACP_PROTOCOL_ERROR, ACP_POLICY_ERROR,
@@ -121,25 +143,57 @@ class SandboxProbe:
     def check(self, pid: int, root: str, existing_file: str) -> None: ...
 ~~~
 
-Use a lock/event for lifecycle ownership. Correlate integer request IDs,
-bound NDJSON frames, drain stderr, and guarantee one terminal result and one
-session/cancel notification. Initialize with integer protocolVersion 1,
-session/new with canonical cwd and mcpServers: [], prompt with the returned
-sessionId, and project bounded session/update events to fixed kind/status
-summaries. A reverse permission request is a policy error. Unknown extension
-fields are ignored privately; malformed or oversized frames are typed errors.
-Cancellation tests stop at ACP notification and protocol grace; no process
-signal assertions belong in this gate.
+Use a lock/event for lifecycle ownership. Correlate exact JSON-RPC IDs,
+including null/int64/string acceptance and bool/fractional rejection, bound
+NDJSON frames, drain stderr, and guarantee one terminal result and at most one
+session/cancel notification. Assert the exact fixtures, with
+`"jsonrpc":"2.0"` on every frame:
 
-Sandbox tests use stubs for the ctypes boundary. They cover PID binding,
-read-allowed/write-denied root and existing-file checks, fail-open warning
-  handling, missing/invalid SPI, invalid returns, child exit, and a final
-  pre-prompt check. They do not pin host identity or release data.
+~~~json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"grokbuild-subagent","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/fixture/repo","additionalDirectories":[],"mcpServers":[]}}
+{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session-1","prompt":[{"type":"text","text":"inspect target"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}
+{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}
+{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"cancelled"}}}
+~~~
+
+Require response-ID echo for initialize/session/new/prompt and the
+permission response, require initialize `result.protocolVersion == 1`, and
+reject any mismatched ID or protocol version. Project the update fixture to
+`agent_message/unknown` and `final_message == "done"`; project `plan` to
+`plan/unknown`; project both `tool_call` and `tool_call_update` with tool status
+copied only from the official enum, with missing or null mapping to `unknown`;
+and never project titles, plan entries, paths,
+arguments, rawInput, or rawOutput. A reverse permission request sends one
+`session/cancel`, answers its ID once with the legal cancelled result, accepts
+bounded post-cancel updates until the prompt response or grace, and then
+returns `ACP_POLICY_ERROR`.
+Unknown extension fields/notifications are ignored only after bounded private
+recording; malformed known frames and invalid update discriminators are typed
+`ACP_PROTOCOL_ERROR` failures.
+
+The cleanup test matrix covers successful response, cancellation,
+disconnect, timeout, EOF, and dispatcher failure. The successful fake peer
+deliberately keeps stdin/stdout open after its prompt response and spawns a
+descendant; assert no process-group member, descendant, pipe, reader, or
+watcher thread survives. Non-success tests assert one cancel only when a
+session exists, clipped grace, close, TERM/KILL fallback, reap, and joins.
+
+Sandbox tests use stubs for the ctypes boundary. They cover exactly three
+checkpoints—after spawn/PID capture, after initialize+session/new, and
+immediately before session/prompt—and at each checkpoint assert same live PID,
+root read allowed, tracked probe-file read allowed, root create/write denied,
+and tracked probe-file write denied. They also cover canonical Git root,
+deterministic tracked-file selection, non-Git/empty/no-file invalid roots,
+bounded status bytes, fail-open warning handling, missing/invalid SPI, invalid
+returns, and child exit. They do not pin host identity or release data.
 
 3. Make the fake peer exercise initialize, session/new, session/prompt,
    session/update, session/cancel, permission, malformed/oversized input,
-   stderr backpressure, timeout, disconnect, and a non-default session ID.
-   It emits no old report format.
+   stderr backpressure, timeout, disconnect, a non-default session ID, and a
+   successful prompt whose peer and descendant stay open until cleanup. It
+   emits no old report format.
 
 4. Run the focused tests again, then the complete current suite:
 
@@ -189,23 +243,35 @@ oversized values. Keep the artifacts type exactly Mapping[str, str] | None.
 
 runner.py must:
 
-1. Validate input and a canonical root. Review accepts an existing directory;
-   task requires a real clean linked worktree immediately before spawn.
+1. Validate input and a canonical root. Review requires the canonical top
+   level of a Git worktree, chooses the first existing regular tracked probe
+   file from one bounded sorted `git ls-files -z --cached` result, and fails
+   `INVALID_ROOT` for non-Git, subdirectory, empty, or no-file roots. Review
+   need not be clean. Task requires a real clean linked worktree immediately
+   before spawn.
 2. Create the private run directory and prompt artifact, derive absolute child
    and host deadlines from one monotonic start, and launch the exact ACP
    command/environment from the shared contract.
-3. Run ACP initialize/session/new/prompt/update, perform the review sandbox
-   checks, and map stop reasons to one public completion. Use one lock/event
-   ownership path for cancel, disconnect, timeout, close, and reverse
-   requests.
-4. Drain stdout and stderr with bounded readers. On a non-completed outcome,
-   send one session/cancel, wait clipped protocol grace, TERM the process
-   group, wait clipped TERM grace, KILL if needed, close pipes, join readers,
-   and reap. Do not extend start+300.
+3. Run ACP initialize/session/new/prompt/update, perform exactly three review
+   sandbox checks (after spawn/PID capture, after initialize+session/new, and
+   immediately before session/prompt), and map stop reasons to one public
+   completion. Each check verifies the same live PID, root/probe-file reads
+   allowed, and root create/write and probe-file write denied. Use one
+   lock/event ownership path for cancel, disconnect, timeout, close, and
+   reverse requests.
+4. Drain stdout and stderr with bounded readers. Use one universal cleanup
+   path: on success, do not send session/cancel; close stdin, wait/reap within
+   remaining host time, TERM/KILL the process group if the child or a
+   descendant stays open, reap, and join readers/watchers. On non-success,
+   send session/cancel once when a session exists, wait clipped protocol
+   grace, close stdin, TERM/KILL/reap, and join the same readers/watchers. No
+   operation extends start+300 or leaves a descendant, pipe, or thread.
 5. For task, derive changed files from one post-run
    git status --porcelain=v1 -z --untracked-files=all. For review, compare
-   bounded status before/after and return an empty changed_files list. Write
-   provenance and result privately, then serialize only the safe result.
+   the exact bounded porcelain-v1-z status bytes captured before spawn and
+   after cleanup as a secondary mutation check (sandbox remains primary), and
+   return an empty changed_files list only when they match. Write provenance
+   and result privately, then serialize only the safe result.
 
 server.py keeps exactly two MCP tools and the inherited marker guard. It
 returns typed failures and never returns raw child frames, prompts, tool
@@ -213,15 +279,25 @@ input/output, stderr, or secrets.
 
 ### Smoke, policy, documentation, and deletion
 
-- mcp_smoke.py uses the fake ACP peer to verify the two tool names, ACP
-  handshake, one fresh session per call, cancellation/disconnect/timeout
-  cleanup, and safe artifact paths.
+- mcp_smoke.py uses the fake ACP peer to verify the two tool names, exact
+  JSON-RPC 2.0 initialize/session/new/session/prompt/session/update fixtures,
+  protocol-version and response-ID validation, the fixed event/final-message
+  projection, one fresh session per call, reverse-permission cancellation,
+  the exactly-three sandbox probe checkpoints, and safe artifact paths. Its
+  successful peer deliberately keeps stdin/stdout open and spawns a
+  descendant after the prompt response; smoke asserts the process group,
+  descendant, pipes, and reader/watcher threads are gone. It also covers
+  cancellation/disconnect/timeout cleanup.
 - check_plugin_policy.py parses source and exact tokenized argv. It rejects
   tool filters, capability-disabling flags, turn caps, and the removed
   command/report path while accepting --always-approve. It must not depend on
   agent-controlled prose.
 - README.md documents ACP-only operation, approval metadata, sandbox checks,
   deadlines, private artifacts, installation, and the three acceptance gates.
+- The contract, runner, server, and documentation tests assert the review
+  root schema (canonical Git top level, deterministic tracked probe,
+  non-Git/empty/no-file rejection), exact before/after status-byte comparison,
+  empty review `changed_files`, and the ACP projection fixtures.
 - Keep .mcp.json's exact command, cwd, tools, approval modes, startup timeout
   30, and tool timeout 300. Update only the plugin version/cachebuster needed
   for reinstall.
@@ -292,12 +368,15 @@ The operator owns cleanup and keeps both roots until review is complete.
 
 ### Normal live calls
 
-Run one review on an existing operator-owned repository outside the writable
-exceptions, then one task on the linked fixture. Record only one private
-Markdown acceptance report and the normal private run artifacts. Manually
-record the observed counts: review approvals=0 and task approvals=1. If the
-host does not visibly show the task approval before spawn, mark acceptance
-BLOCKED; do not infer it from child flags or ACP permission messages.
+Run one review on an existing operator-owned Git worktree top level outside
+the writable exceptions; it must contain at least one tracked regular file.
+Record its exact bounded porcelain-v1-z status bytes before and after and
+require `changed_files=[]`. Then run one task on the linked fixture. Record
+only one private Markdown acceptance report and the normal private run
+artifacts. Manually record the observed counts: review approvals=0 and task
+approvals=1. If the host does not visibly show the task approval before spawn,
+mark acceptance BLOCKED; do not infer it from child flags or ACP permission
+messages.
 
 Use this exact task prompt:
 

@@ -42,23 +42,35 @@ environment is an overlay of the host environment:
 - Task removes any inherited GROK_SANDBOX after the one outer approval.
 - Both set GROKBUILD_SUBAGENT_CHILD=1. The parent environment is unchanged.
 
+Review requires `canonical_root` to be the canonical Git worktree top level of
+an existing worktree. The worktree need not be clean. A non-Git directory, a Git
+subdirectory, and an empty worktree fail `INVALID_ROOT`. From one bounded
+`git ls-files -z --cached` result from `canonical_root`, sort tracked paths by
+their raw path bytes and choose the first path that resolves inside the root
+to an existing regular file (not a directory or symlink). If there is no such
+probe file, fail `INVALID_ROOT`.
+
 Review checks stderr for the exact fail-open warning
-Sandbox could not be applied, continuing without sandbox and fails with
-ACP_SANDBOX_ERROR if it appears. Before session/prompt, sandbox_pid.py binds
-the practical check to the exact child PID. It verifies that the canonical
-root is an allowed read target, that an existing file is readable, and that
-root write/create plus existing-file write are denied. The probe must return
-valid results twice and once immediately before prompt; child exit, identity
-change, missing/invalid SPI, invalid result, or a failed check is
-ACP_SANDBOX_ERROR. This is an operational filesystem check; no host,
+`Sandbox could not be applied, continuing without sandbox` and fails with
+`ACP_SANDBOX_ERROR` if it appears. It captures the exact bounded bytes from
+`git -C canonical_root status --porcelain=v1 -z --untracked-files=all` before
+spawn and after cleanup; any byte difference is a secondary mutation failure,
+not sandbox proof, and maps to `ACP_SANDBOX_ERROR`. Review always returns
+`changed_files: []` when the bytes match.
+
+Before prompt, `sandbox_pid.py` runs exactly three checks, in this order: (1)
+after spawn/PID capture, (2) after initialize+session/new, and (3) immediately before session/prompt.
+Every check
+binds the same live child PID and verifies that the canonical root is an
+allowed read target, the selected tracked probe file is readable, root
+create/write is denied, and tracked probe-file write is denied. Child exit,
+identity change, missing/invalid SPI, invalid result, or a failed predicate is
+`ACP_SANDBOX_ERROR`. This is an operational filesystem check; no host,
 executable, image, profile-guide, or release fingerprint table exists. It
-does not claim to
-restrict remote web or MCP effects.
+does not claim to restrict remote web or MCP effects.
 
 Task validates a real canonical clean linked worktree immediately before
-spawn. Review records a bounded Git status before and after and returns no
-changed files; an unexpected obvious status change is an error rather than a
-claim that the sandbox was safe.
+spawn. The bridge never creates, cleans, or promotes either mode's worktree.
 
 ## ACP client
 
@@ -81,25 +93,78 @@ Transport requirements:
 - NDJSON frames are read in bounded chunks; no unbounded readline or queue.
   MAX_FRAME_BYTES is 262144, MAX_TRANSCRIPT_BYTES is 1048576, and
   MAX_STDERR_BYTES is 262144.
-- Outgoing integer request IDs correlate exactly once. Incoming legal
-  RequestId values are integer, string, or null; values are not coerced.
-- The client sends initialize with integer protocolVersion 1, then session/new
-  with canonical cwd and honest mcpServers: []. It uses the returned sessionId
-  for one session/prompt and session/cancel.
+- Every request, response, and notification frame carries
+  `"jsonrpc":"2.0"`. Outgoing request IDs are the integers 1, 2, and 3 for
+  initialize, session/new, and session/prompt. Incoming `RequestId` values
+  are only JSON null, an int64 integer, or a string; booleans, fractional
+  numbers, out-of-range integers, and other types are rejected. A response
+  ID must echo the corresponding request ID as the exact JSON value and type
+  (including null); IDs are never coerced or reused.
+- The exact wire fixtures are:
+
+  ~~~json
+  {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"grokbuild-subagent","version":"0.1.0"}}}
+  {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/fixture/repo","additionalDirectories":[],"mcpServers":[]}}
+  {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session-1","prompt":[{"type":"text","text":"inspect target"}]}}
+  {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}
+  {"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}
+  ~~~
+
+  The exact fake-peer response fixtures are
+  `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}`,
+  `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-1"}}`,
+  and `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}`.
+  The client requires the initialize response protocolVersion to be the
+  integer 1 and validates every response ID before accepting its result.
+  `additionalDirectories` is always the empty array and `mcpServers` is
+  always the honest empty array; the returned session ID is used unchanged.
+- An agent update is the exact notification shape
+  `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}`.
+  A permission request fixture is
+  `{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"session-1","toolCall":{"toolCallId":"tool-1"},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}}`.
+  It is a request with the same JSON-RPC envelope and a
+  legal request ID. After sending exactly one session/cancel, the client
+  answers that ID exactly once with the legal ACP result
+  `{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"cancelled"}}}`
+  (the echoed ID can also be an integer or null). It then accepts bounded
+  post-cancel session/update notifications until the original prompt
+  response or the clipped protocol grace, returns public `ACP_POLICY_ERROR`,
+  and cleans up. It never creates another approval. Unknown reverse requests
+  receive one JSON-RPC error response with the echoed ID and then
+  `ACP_PROTOCOL_ERROR`.
 - InitializeResponse extension data, including any _meta value, is bounded,
   private, and ignored. No _meta.mcpServers schema or name is a dependency.
-- session/update projects only fixed protocol kinds and statuses. Agent titles,
-  arguments, paths, and raw update data are never public.
-- A reverse permission request is answered as a typed ACP_POLICY_ERROR; it
-  never creates another user approval. Unknown reverse requests receive one
-  protocol response and then ACP_PROTOCOL_ERROR. Unknown notifications are
-  ignored after bounded private recording.
+- `session/update` projects only these safe mappings: `agent_message_chunk`
+  becomes `EventSummary(kind="agent_message", status="unknown")`, `plan`
+  becomes `EventSummary(kind="plan", status="unknown")`, `tool_call` becomes
+  `EventSummary(kind="tool_call", status=official_status)`, and
+  `tool_call_update` becomes `EventSummary(kind="tool_update", status=official_status)`.
+  Tool status is copied only from the official enum
+  `pending|in_progress|completed|failed`; an omitted or null tool status maps
+  to `unknown`, and any other value is `ACP_PROTOCOL_ERROR`. Final-message
+  text is the bounded concatenation of only `text` values in
+  `agent_message_chunk` content blocks. Agent titles, plan entries, tool
+  titles, locations, rawInput, rawOutput, arguments, and all other update data
+  are discarded from the public projection.
+- Unknown extension notifications are ignored after bounded private
+  recording; malformed known frames, oversized frames, and invalid
+  session/update discriminators are typed `ACP_PROTOCOL_ERROR` failures.
 - The client emits at most one terminal result and at most one
   session/cancel notification. Cancellation, disconnect, timeout, EOF, and
-  dispatcher errors wake all waiters and close exactly once.
-- stderr is drained concurrently. The cleanup path sends session/cancel,
-  waits up to five seconds clipped to the host deadline, sends TERM, waits up
-  to five more clipped seconds, then sends KILL if needed and always reaps.
+  dispatcher errors wake all waiters and enter the one cleanup path.
+- That cleanup path is universal. On a successful prompt response it never
+  sends session/cancel: it closes child stdin, waits/reaps within the
+  remaining host deadline, sends TERM to the process group if the child or a
+  descendant stays open, sends KILL if still needed, reaps, and joins the
+  stdout/stderr readers and descendant watchers. On every non-success outcome,
+  it sends session/cancel once when a session exists, waits for clipped
+  protocol grace, closes stdin, sends TERM, waits for clipped TERM grace,
+  sends KILL if needed, reaps, and joins the same readers/watchers. Every
+  wait, join, and signal uses only the original host deadline; no second clock
+  is opened.
+- stderr is drained concurrently and joins are bounded. Process-group
+  termination/reaping must leave no child descendant, open pipe, reader, or
+  watcher thread behind.
 
 The child deadline is start+240 seconds and the host deadline is start+300
 seconds. No operation opens a second window; all grace and joins use remaining
@@ -175,7 +240,11 @@ Grok metadata.
 Implementation has exactly three gates, detailed in the paired plan:
 
 1. Build isolated ACP and PID modules plus a fake peer while current
-   production stays selected and the full suite remains green.
+   production stays selected and the full suite remains green. Gate 1/2 tests
+   and smoke must include a successful fake peer that deliberately keeps its
+   stdin/stdout open after the prompt response and spawns a descendant that
+   stays open; the assertions require the process group, descendant, pipes,
+   and reader/watcher threads all gone after the call.
 2. Make one atomic production cutover, selecting ACP only and deleting the
    old command/parser/report/fake paths in that same commit.
 3. Reinstall and run normal live review/task acceptance. Keep one private
