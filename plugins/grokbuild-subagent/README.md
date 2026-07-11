@@ -140,7 +140,7 @@ and never invoke live Grok:
 
 The policy checker accepts exactly one `codex mcp get --json` path and checks
 only fields that transport output emits: serialized server name
-`grokbuild_subagent`, enabled/disabled state, stdio command/args/env/env_vars/cwd,
+`grokbuild-subagent`, enabled/disabled state, stdio command/args/env/env_vars/cwd,
 `startup_timeout_sec: 30.0`, `tool_timeout_sec: 300.0`, the exact two enabled
 tools, and a present `disabled_tools: null`. It does not infer source approval
 settings.

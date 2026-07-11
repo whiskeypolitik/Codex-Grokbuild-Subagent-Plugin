@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 
-EXPECTED_NAME = "grokbuild_subagent"
+EXPECTED_NAME = "grokbuild-subagent"
 EXPECTED_COMMAND = "/opt/homebrew/bin/python3"
 EXPECTED_ARGS = ["-m", "bridge.server"]
 EXPECTED_CWD = "/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent"

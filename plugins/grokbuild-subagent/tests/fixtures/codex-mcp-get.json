@@ -1,5 +1,5 @@
 {
-  "name": "grokbuild_subagent",
+  "name": "grokbuild-subagent",
   "enabled": true,
   "disabled_reason": null,
   "transport": {

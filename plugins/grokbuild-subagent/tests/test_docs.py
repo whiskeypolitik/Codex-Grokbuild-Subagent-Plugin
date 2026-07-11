@@ -108,7 +108,7 @@ class DocumentationAndPolicyTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
 
         fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(fixture["name"], "grokbuild_subagent")
+        self.assertEqual(fixture["name"], "grokbuild-subagent")
         self.assertIsNone(fixture["disabled_reason"])
         self.assertIsNone(fixture["transport"]["env"])
         self.assertEqual(fixture["transport"]["env_vars"], [])
