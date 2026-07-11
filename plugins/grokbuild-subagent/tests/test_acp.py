@@ -397,6 +397,83 @@ class ACPClientTests(unittest.TestCase):
                     self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
                 self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
 
+    def test_session_update_params_meta_and_enum_containers_are_typed_protocol_errors(self) -> None:
+        class MatrixTransport(self.acp.ACPTransport):
+            def __init__(self, params: dict[str, object]) -> None:
+                self.responses: list[dict[str, object]] = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    {"jsonrpc": "2.0", "method": "session/update", "params": params},
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                return None
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+        valid_update = {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "safe"},
+        }
+        for invalid_meta in (7, []):
+            with self.subTest(params_meta=invalid_meta):
+                transport = MatrixTransport({"sessionId": "session-1", "update": valid_update, "_meta": invalid_meta})
+                with self.assertRaises(self.acp.ACPError) as raised:
+                    self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+                self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+
+        malformed_updates = [
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-1",
+                "title": "read",
+                "kind": {},
+            },
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-1",
+                "title": "read",
+                "status": [],
+            },
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-1",
+                "title": "read",
+                "content": [{"type": {}}],
+            },
+            {
+                "sessionUpdate": "plan",
+                "entries": [{"content": "step", "priority": {}, "status": "pending"}],
+            },
+            {
+                "sessionUpdate": "plan",
+                "entries": [{"content": "step", "priority": "high", "status": []}],
+            },
+            {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": "mode", "name": "Mode", "type": {}, "currentValue": "x"}],
+            },
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "x", "annotations": {"audience": [{}]}},
+            },
+        ]
+        for update in malformed_updates:
+            with self.subTest(update=update):
+                transport = MatrixTransport({"sessionId": "session-1", "update": update})
+                with self.assertRaises(self.acp.ACPError) as raised:
+                    self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+                self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+
+    def test_non_json_constants_are_protocol_errors_at_transport_parse(self) -> None:
+        process, transport = self.spawn("non_json_constant")
+        with self.assertRaises(self.acp.ACPError) as raised:
+            self.client(process, transport, mode="non_json_constant").run("inspect target")
+        self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+        self.assert_process_stopped(process)
+
     def test_unknown_stop_reason_is_protocol_error(self) -> None:
         process, transport = self.spawn("invalid_stop_reason")
         with self.assertRaises(self.acp.ACPError) as raised:

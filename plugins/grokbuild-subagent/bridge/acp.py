@@ -67,6 +67,10 @@ _ERROR_CODES = frozenset(
 )
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 class ACPError(Exception):
     """Typed failure safe for the runner to map to public contracts."""
 
@@ -313,8 +317,8 @@ class SubprocessTransport(ACPTransport):
         raw = self._readline(deadline)
         self._record(raw)
         try:
-            value = json.loads(raw[:-1].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            value = json.loads(raw[:-1].decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError) as exc:
             raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame is not valid JSON") from exc
         if not isinstance(value, dict):
             raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame must be an object")
@@ -548,6 +552,7 @@ class ACPClient:
     def _project_update(self, params: Any) -> None:
         if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
             raise ACPError("ACP_PROTOCOL_ERROR", "session/update session is invalid")
+        self._validate_meta(params)
         update = params.get("update")
         if not isinstance(update, dict) or not isinstance(update.get("sessionUpdate"), str):
             raise ACPError("ACP_PROTOCOL_ERROR", "session/update payload is invalid")
@@ -576,7 +581,7 @@ class ACPClient:
             status: Any = update.get("status")
             if status is None:
                 status = "unknown"
-            elif status not in _STATUS_VALUES:
+            elif not isinstance(status, str) or status not in _STATUS_VALUES:
                 raise ACPError("ACP_PROTOCOL_ERROR", "tool status is invalid")
             self._add_event("tool_call" if discriminator == "tool_call" else "tool_update", status)
         elif discriminator == "available_commands_update":
@@ -675,7 +680,7 @@ class ACPClient:
             ):
                 raise ACPError("ACP_PROTOCOL_ERROR", "configuration option is invalid")
             option_type = option.get("type")
-            if option_type not in {"select", "boolean"}:
+            if not isinstance(option_type, str) or option_type not in {"select", "boolean"}:
                 raise ACPError("ACP_PROTOCOL_ERROR", "configuration option type is invalid")
             if option_type == "select":
                 if not isinstance(option.get("currentValue"), str) or not isinstance(option.get("options"), list):
@@ -739,10 +744,14 @@ class ACPClient:
         ):
             raise ACPError("ACP_PROTOCOL_ERROR", "tool call title is invalid")
         kind = tool_call.get("kind")
-        if "kind" in tool_call and (kind is not None or not update) and kind not in _TOOL_KIND_VALUES:
+        if (
+            "kind" in tool_call
+            and (kind is not None or not update)
+            and (not isinstance(kind, str) or kind not in _TOOL_KIND_VALUES)
+        ):
             raise ACPError("ACP_PROTOCOL_ERROR", "tool call kind is invalid")
         status = tool_call.get("status")
-        if status is not None and status not in _STATUS_VALUES:
+        if status is not None and (not isinstance(status, str) or status not in _STATUS_VALUES):
             raise ACPError("ACP_PROTOCOL_ERROR", "tool call status is invalid")
         if "content" in tool_call:
             content = tool_call["content"]
@@ -763,13 +772,16 @@ class ACPClient:
         if not isinstance(content, list):
             raise ACPError("ACP_PROTOCOL_ERROR", "tool call content is invalid")
         for item in content:
-            if not isinstance(item, dict) or item.get("type") not in {"content", "diff", "terminal"}:
+            if not isinstance(item, dict):
                 raise ACPError("ACP_PROTOCOL_ERROR", "tool call content item is invalid")
-            if item["type"] == "content":
+            item_type = item.get("type")
+            if not isinstance(item_type, str) or item_type not in {"content", "diff", "terminal"}:
+                raise ACPError("ACP_PROTOCOL_ERROR", "tool call content item is invalid")
+            if item_type == "content":
                 if "content" not in item:
                     raise ACPError("ACP_PROTOCOL_ERROR", "tool call content item is invalid")
                 cls._validate_content_block(item["content"])
-            elif item["type"] == "diff":
+            elif item_type == "diff":
                 if not isinstance(item.get("path"), str) or not isinstance(item.get("newText"), str):
                     raise ACPError("ACP_PROTOCOL_ERROR", "tool call diff is invalid")
                 cls._validate_optional_string(item, "oldText")
@@ -801,6 +813,7 @@ class ACPClient:
                 not isinstance(option, dict)
                 or not isinstance(option.get("optionId"), str)
                 or not isinstance(option.get("name"), str)
+                or not isinstance(option.get("kind"), str)
                 or option.get("kind") not in _PERMISSION_OPTION_KINDS
             ):
                 raise ACPError("ACP_PROTOCOL_ERROR", "permission request option is invalid")
@@ -816,7 +829,7 @@ class ACPClient:
             if not isinstance(content.get("text"), str):
                 raise ACPError("ACP_PROTOCOL_ERROR", "text content is invalid")
             cls._validate_annotations(content)
-        elif block_type in {"image", "audio"}:
+        elif isinstance(block_type, str) and block_type in {"image", "audio"}:
             if not isinstance(content.get("data"), str) or not isinstance(content.get("mimeType"), str):
                 raise ACPError("ACP_PROTOCOL_ERROR", "media content is invalid")
             if block_type == "image":
@@ -864,7 +877,9 @@ class ACPClient:
                 raise ACPError("ACP_PROTOCOL_ERROR", "content annotations are invalid")
             audience = annotations.get("audience")
             if audience is not None:
-                if not isinstance(audience, list) or any(role not in {"assistant", "user"} for role in audience):
+                if not isinstance(audience, list) or any(
+                    not isinstance(role, str) or role not in {"assistant", "user"} for role in audience
+                ):
                     raise ACPError("ACP_PROTOCOL_ERROR", "content annotation audience is invalid")
             cls._validate_optional_string(annotations, "lastModified")
             priority = annotations.get("priority")
@@ -887,7 +902,9 @@ class ACPClient:
             if (
                 not isinstance(entry, dict)
                 or not isinstance(entry.get("content"), str)
+                or not isinstance(entry.get("priority"), str)
                 or entry.get("priority") not in _PLAN_PRIORITY_VALUES
+                or not isinstance(entry.get("status"), str)
                 or entry.get("status") not in _PLAN_STATUS_VALUES
             ):
                 raise ACPError("ACP_PROTOCOL_ERROR", "plan entry is invalid")

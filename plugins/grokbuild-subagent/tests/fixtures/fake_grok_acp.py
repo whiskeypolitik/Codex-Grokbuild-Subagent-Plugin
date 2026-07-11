@@ -69,6 +69,14 @@ def main() -> int:
     if prompt is None:
         return 0
     record(prompt)
+    if MODE == "non_json_constant":
+        sys.stdout.write(
+            '{"jsonrpc":"2.0","method":"extension/notice","params":{"private":{"value":NaN}}}\n'
+        )
+        sys.stdout.write('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
+        sys.stdout.flush()
+        sys.stdin.buffer.read()
+        return 0
     if MODE in {"disconnect", "eof"}:
         return 0
     if MODE == "timeout":
