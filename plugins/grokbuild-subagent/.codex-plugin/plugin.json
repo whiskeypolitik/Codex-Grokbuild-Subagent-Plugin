@@ -1,6 +1,6 @@
 {
   "name": "grokbuild-subagent",
-  "version": "0.1.0+codex.20260711023017",
+  "version": "0.1.0+codex.20260711031053",
   "description": "Delegate trusted review and implementation work to the local GrokBuild CLI.",
   "author": {
     "name": "Andrew Gordon"

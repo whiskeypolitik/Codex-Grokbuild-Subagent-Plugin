@@ -55,6 +55,7 @@ class _ActiveCall:
     request_id: Any
     token: CancellationToken
     thread: threading.Thread
+    deadline: float
 
 
 class _State:
@@ -168,7 +169,12 @@ def _start_call(state: _State, request_id: Any, mode: str, arguments: Mapping[st
             _jsonrpc_error(state, request_id, ACTIVE_CALL_ERROR, "one active call is already running")
             return
         token = CancellationToken()
-        active = _ActiveCall(request_id=request_id, token=token, thread=None)  # type: ignore[arg-type]
+        active = _ActiveCall(
+            request_id=request_id,
+            token=token,
+            thread=None,  # type: ignore[arg-type]
+            deadline=time.monotonic() + float(MCP_TOOL_TIMEOUT_SEC),
+        )
         thread = threading.Thread(
             target=_run_call,
             args=(state, active, mode, arguments),
@@ -200,7 +206,7 @@ def _wait_active(state: _State, *, cancel: bool, grace: float = 0.05) -> None:
         if not active.thread.is_alive():
             return
         active.token.cancel()
-    deadline = time.monotonic() + max(0.0, float(MCP_TOOL_TIMEOUT_SEC))
+    deadline = active.deadline
     while active.thread.is_alive() and time.monotonic() < deadline:
         active.thread.join(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
 

@@ -442,30 +442,96 @@ def _probe_version(*, deadline: float | None = None) -> str:
         timeout = min(timeout, max(0.0, deadline - time.monotonic()))
         if timeout <= 0:
             raise _failure("GROK_TIMEOUT", "MCP tool budget expired during version probe")
+
+    started = time.monotonic()
+    probe_deadline = started + timeout
+    cleanup_deadline = deadline if deadline is not None else probe_deadline + CLEANUP_RESERVE_SEC
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             [str(binary), "--version"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
-            check=False,
-            timeout=timeout,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        if deadline is not None and time.monotonic() >= deadline:
-            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during version probe") from exc
-        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe timed out") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe failed") from exc
-    if completed.returncode != 0:
+
+    try:
+        process_group = os.getpgid(process.pid)
+    except OSError:
+        process_group = process.pid
+    stdout_data = bytearray()
+    stderr_data = bytearray()
+    stdout_overflow = threading.Event()
+    stderr_overflow = threading.Event()
+    readers = [
+        threading.Thread(
+            target=_read_stream,
+            args=(process.stdout, MAX_STDOUT_BYTES, stdout_data, stdout_overflow),
+            daemon=True,
+        ),
+        threading.Thread(
+            target=_read_stream,
+            args=(process.stderr, MAX_STDERR_BYTES, stderr_data, stderr_overflow),
+            daemon=True,
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+
+    lifecycle_code: str | None = None
+    try:
+        while process.poll() is None:
+            if stdout_overflow.is_set() or stderr_overflow.is_set():
+                lifecycle_code = "GROK_EXEC_ERROR"
+                break
+            now = time.monotonic()
+            if now >= probe_deadline:
+                lifecycle_code = "GROK_TIMEOUT"
+                break
+            time.sleep(0.005)
+        if lifecycle_code is not None and process.poll() is None:
+            remaining = max(0.0, cleanup_deadline - time.monotonic())
+            _terminate_process(process, budget_sec=remaining, process_group=process_group)
+        else:
+            try:
+                process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+            except (OSError, subprocess.TimeoutExpired):
+                lifecycle_code = lifecycle_code or "GROK_EXEC_ERROR"
+                _terminate_process(
+                    process,
+                    budget_sec=max(0.0, cleanup_deadline - time.monotonic()),
+                    process_group=process_group,
+                )
+    finally:
+        for reader in readers:
+            reader.join(timeout=max(0.0, min(cleanup_deadline, time.monotonic() + TERMINATION_GRACE_SEC) - time.monotonic()))
+        for stream in (getattr(process, "stdout", None), getattr(process, "stderr", None)):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+        for reader in readers:
+            if reader.is_alive():
+                lifecycle_code = lifecycle_code or "GROK_EXEC_ERROR"
+
+    if lifecycle_code == "GROK_TIMEOUT":
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during version probe")
+        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe timed out")
+    if lifecycle_code is not None or stdout_overflow.is_set() or stderr_overflow.is_set():
+        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe output exceeded its bound")
+    if process.returncode != 0:
         raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe failed")
-    raw = completed.stdout
+    raw = bytes(stdout_data)
     if isinstance(raw, str):
         version = raw.strip()
     else:
         try:
-            version = bytes(raw or b"").decode("utf-8").strip()
+            version = raw.decode("utf-8").strip()
         except UnicodeDecodeError as exc:
             raise _failure("GROK_EXEC_ERROR", "Grok version response is not valid UTF-8") from exc
     if not version:
@@ -639,6 +705,105 @@ def _result_with_artifacts(
     return result_payload(outcome, code, report, artifacts)
 
 
+def _finalize_run(
+    stdout: bytes,
+    stderr: bytes,
+    returncode: int | None,
+    lifecycle_code: str | None,
+    artifacts: dict[str, str],
+    provenance: Mapping[str, Any],
+    abort: threading.Event,
+) -> dict[str, Any] | None:
+    """Write private child artifacts and serialize one typed result."""
+
+    provenance_path = Path(artifacts["provenance"])
+    if not provenance_path.exists():
+        _write_json_private(provenance_path, provenance)
+    if abort.is_set():
+        return None
+    _write_private(Path(artifacts["stdout"]), stdout[:MAX_STDOUT_BYTES])
+    if abort.is_set():
+        return None
+    _write_private(Path(artifacts["stderr"]), stderr[:MAX_STDERR_BYTES])
+    if abort.is_set():
+        return None
+
+    code = lifecycle_code
+    report: Report | None = None
+    if code is None:
+        if GROK_FAIL_OPEN_WARNING.encode("utf-8") in stderr:
+            code = "GROK_SANDBOX_ERROR"
+        elif returncode not in (0, None):
+            code = "GROK_EXIT_ERROR"
+        else:
+            try:
+                report = parse_report(stdout)
+            except BridgeFailure as failure:
+                code = failure.code
+
+    result = (
+        _result_with_artifacts("error", code, None, artifacts)
+        if code is not None
+        else _result_with_artifacts("ok", None, report, artifacts)
+    )
+    if abort.is_set():
+        return None
+    _write_json_private(Path(artifacts["result"]), result)
+    return result
+
+
+def _bounded_finalize(
+    stdout: bytes,
+    stderr: bytes,
+    returncode: int | None,
+    lifecycle_code: str | None,
+    artifacts: dict[str, str],
+    provenance: Mapping[str, Any],
+    *,
+    deadline: float,
+    fallback_code: str | None,
+) -> dict[str, Any]:
+    """Bound final artifact/result work by the active host deadline."""
+
+    # Leave a small scheduling margin so the caller returns before the host
+    # deadline, rather than at it.
+    remaining = deadline - time.monotonic() - 0.02
+    if remaining <= 0:
+        raise _failure(fallback_code or "ARTIFACT_ERROR", "artifact finalization exceeded the MCP deadline")
+    holder: dict[str, Any] = {}
+    abort = threading.Event()
+
+    def finalize() -> None:
+        try:
+            holder["result"] = _finalize_run(
+                stdout,
+                stderr,
+                returncode,
+                lifecycle_code,
+                artifacts,
+                provenance,
+                abort,
+            )
+        except BaseException as exc:  # propagate typed failures to the caller
+            holder["error"] = exc
+
+    thread = threading.Thread(target=finalize, name="grokbuild-finalize", daemon=True)
+    thread.start()
+    thread.join(timeout=remaining)
+    if thread.is_alive():
+        abort.set()
+        raise _failure(fallback_code or "ARTIFACT_ERROR", "artifact finalization exceeded the MCP deadline")
+    error = holder.get("error")
+    if isinstance(error, BridgeFailure):
+        raise error
+    if error is not None:
+        raise _failure("ARTIFACT_ERROR", "artifact finalization failed")
+    result = holder.get("result")
+    if not isinstance(result, dict):
+        raise _failure(fallback_code or "ARTIFACT_ERROR", "artifact finalization did not produce a result")
+    return result
+
+
 def _build_prompt_bytes(mode: str, user_prompt: str) -> bytes:
     """Build the final prompt and bound it to input bytes plus fixed wrapper bytes."""
 
@@ -673,6 +838,7 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
     argv: list[str] | None = None
     stdout = b""
     stderr = b""
+    finalization_started = False
     try:
         if not isinstance(mode, str) or mode not in {"review", "task"}:
             raise _failure("INVALID_INPUT", "mode must be review or task")
@@ -717,53 +883,55 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             child_deadline=child_deadline,
             host_deadline=host_deadline,
         )
-        _write_private(Path(artifacts["stdout"]), stdout)
-        _write_private(Path(artifacts["stderr"]), stderr)
-
-        if lifecycle_code is not None:
-            raise _failure(lifecycle_code)
-        if GROK_FAIL_OPEN_WARNING.encode("utf-8") in stderr:
-            raise _failure("GROK_SANDBOX_ERROR", "Grok reported a sandbox fail-open warning")
-        if returncode not in (0, None):
-            raise _failure("GROK_EXIT_ERROR", "Grok child exited unsuccessfully")
-        report = parse_report(stdout)
-        result = _result_with_artifacts("ok", None, report, artifacts)
-        _write_json_private(Path(artifacts["result"]), result)
-        return result
+        finalization_started = True
+        provenance = {
+            "root": str(root) if root is not None else None,
+            "prompt_path": str(prompt_path) if prompt_path is not None else None,
+            "argv": argv,
+            "version": version,
+        }
+        return _bounded_finalize(
+            stdout,
+            stderr,
+            returncode,
+            lifecycle_code,
+            artifacts,
+            provenance,
+            deadline=host_deadline,
+            fallback_code=lifecycle_code,
+        )
     except BridgeFailure as failure:
         safe_artifacts = (
             None if failure.code in _PRE_RUN_FAILURE_CODES else artifacts
         )
+        if artifacts is not None and not finalization_started:
+            finalization_started = True
+            provenance = {
+                "root": str(root) if root is not None else None,
+                "prompt_path": str(prompt_path) if prompt_path is not None else None,
+                "argv": argv,
+                "version": version,
+            }
+            try:
+                return _bounded_finalize(
+                    stdout,
+                    stderr,
+                    None,
+                    failure.code,
+                    artifacts,
+                    provenance,
+                    deadline=host_deadline,
+                    fallback_code=failure.code,
+                )
+            except BridgeFailure as finalization_failure:
+                failure = finalization_failure
         try:
             result = _result_with_artifacts("error", failure.code, None, safe_artifacts)
         except BridgeFailure:
             result = _result_with_artifacts("error", "ARTIFACT_ERROR", None, None)
-        if artifacts is not None:
-            try:
-                _write_private(Path(artifacts["stdout"]), stdout[:MAX_STDOUT_BYTES])
-                _write_private(Path(artifacts["stderr"]), stderr[:MAX_STDERR_BYTES])
-                if not Path(artifacts["provenance"]).exists():
-                    _write_json_private(
-                        Path(artifacts["provenance"]),
-                        {
-                            "root": str(root) if root is not None else None,
-                            "prompt_path": str(prompt_path) if prompt_path is not None else None,
-                            "argv": argv,
-                            "version": version,
-                        },
-                    )
-                _write_json_private(Path(artifacts["result"]), result)
-            except BridgeFailure:
-                pass
         return result
     except Exception:
-        result = _result_with_artifacts("error", "ARTIFACT_ERROR", None, artifacts)
-        if artifacts is not None:
-            try:
-                _write_json_private(Path(artifacts["result"]), result)
-            except BridgeFailure:
-                pass
-        return result
+        return _result_with_artifacts("error", "ARTIFACT_ERROR", None, artifacts)
 
 
 __all__ = [

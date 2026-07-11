@@ -280,6 +280,14 @@ class RunnerRootTests(unittest.TestCase):
         provenance = json_load(Path(result["artifacts"]["provenance"]))
         self.assertEqual(provenance["version"], "grok future-compatible 99.1")
 
+    def test_oversized_version_stdout_maps_to_exec_error(self) -> None:
+        result = self.execute_fake(extra_env={"FAKE_GROK_VERSION_MODE": "stdout_over"})
+        self.assert_error_code(result, "GROK_EXEC_ERROR")
+
+    def test_oversized_version_stderr_maps_to_exec_error(self) -> None:
+        result = self.execute_fake(extra_env={"FAKE_GROK_VERSION_MODE": "stderr_over"})
+        self.assert_error_code(result, "GROK_EXEC_ERROR")
+
     def test_missing_and_non_executable_grok_map_to_exec_error(self) -> None:
         runner = self.require_runner()
         missing = self.test_home / "missing-grok"
@@ -541,6 +549,62 @@ class RunnerRootTests(unittest.TestCase):
             f"descendant_returncode={descendant_status['descendant_returncode']} "
             "descendant_reaped=True"
         )
+
+    def test_slow_artifact_finalization_returns_typed_result_before_host_deadline(self) -> None:
+        runner = self.require_runner()
+        entered = threading.Event()
+        release = threading.Event()
+        real_write_private = runner._write_private
+
+        def stalled_write(path: Path, data: bytes) -> None:
+            if path.name == "stdout.bin":
+                entered.set()
+                release.wait(1.0)
+            real_write_private(path, data)
+
+        with mock.patch.object(runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.08), mock.patch.object(
+            runner, "CLEANUP_RESERVE_SEC", 0.12
+        ), mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.20), mock.patch.object(
+            runner, "_write_private", side_effect=stalled_write
+        ):
+            started = time.monotonic()
+            result = self.execute_fake("valid")
+            elapsed = time.monotonic() - started
+
+        self.assertTrue(entered.is_set())
+        release.set()
+        self.assertLess(elapsed, 0.20)
+        self.assertEqual(result.get("outcome"), "error")
+        self.assertEqual(result.get("code"), "ARTIFACT_ERROR")
+        self.assertIsNone(result.get("report"))
+
+    def test_slow_result_serialization_returns_typed_result_before_host_deadline(self) -> None:
+        runner = self.require_runner()
+        entered = threading.Event()
+        release = threading.Event()
+        real_write_json_private = runner._write_json_private
+
+        def stalled_json(path: Path, value: dict[str, Any]) -> None:
+            if path.name == "result.json":
+                entered.set()
+                release.wait(1.0)
+            real_write_json_private(path, value)
+
+        with mock.patch.object(runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.08), mock.patch.object(
+            runner, "CLEANUP_RESERVE_SEC", 0.12
+        ), mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.20), mock.patch.object(
+            runner, "_write_json_private", side_effect=stalled_json
+        ):
+            started = time.monotonic()
+            result = self.execute_fake("valid")
+            elapsed = time.monotonic() - started
+
+        self.assertTrue(entered.is_set())
+        release.set()
+        self.assertLess(elapsed, 0.20)
+        self.assertEqual(result.get("outcome"), "error")
+        self.assertEqual(result.get("code"), "ARTIFACT_ERROR")
+        self.assertIsNone(result.get("report"))
 
     @staticmethod
     def _git(cwd: Path, *args: str) -> str:

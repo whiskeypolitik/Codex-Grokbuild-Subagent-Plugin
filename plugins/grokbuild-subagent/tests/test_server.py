@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
 
 def _load_server() -> Any:
@@ -239,6 +240,47 @@ class ServerTestCase(unittest.TestCase):
         self.assertTrue(reaped.is_set())
         self.assertEqual([message.get("id") for message in messages], [9])
         self.assertEqual(messages[0]["result"]["structuredContent"]["code"], "GROK_CANCELLED")
+
+    def test_cancellation_wait_uses_original_call_deadline_for_stuck_executor(self) -> None:
+        server = self.server
+        started = threading.Event()
+        release = threading.Event()
+
+        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
+            started.set()
+            while not release.is_set():
+                time.sleep(0.002)
+            return _result_payload(server, code="GROK_CANCELLED")
+
+        try:
+            with mock.patch.object(server, "MCP_TOOL_TIMEOUT_SEC", 0.06):
+                begin = time.monotonic()
+                messages = self.run_server(
+                    _transcript(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 10,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "grok_review",
+                                "arguments": {"root": "/tmp", "prompt": "Inspect."},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/cancelled",
+                            "params": {"requestId": 10},
+                        },
+                    ),
+                    execute_fn=execute,
+                )
+                elapsed = time.monotonic() - begin
+        finally:
+            release.set()
+
+        self.assertTrue(started.is_set())
+        self.assertLess(elapsed, 0.10)
+        self.assertEqual(messages, [])
 
     def test_second_concurrent_call_gets_active_call_error_and_does_not_start_child(self) -> None:
         started = threading.Event()

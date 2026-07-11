@@ -54,6 +54,13 @@ def _write_json(path: str, payload: object) -> None:
 
 def main() -> int:
     if "--version" in sys.argv[1:]:
+        version_mode = os.environ.get("FAKE_GROK_VERSION_MODE", "")
+        if version_mode == "stdout_over":
+            os.write(1, b"v" * (262144 + 1))
+            return 0
+        if version_mode == "stderr_over":
+            os.write(2, b"e" * (262144 + 1))
+            return 0
         print(os.environ.get("FAKE_GROK_VERSION", "grok fake 9.9.9"), flush=True)
         return int(os.environ.get("FAKE_GROK_VERSION_EXIT", "0"))
 
