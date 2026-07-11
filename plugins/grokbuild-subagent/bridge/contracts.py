@@ -1,19 +1,21 @@
-"""Dependency-free contracts shared by the GrokBuild bridge and MCP server."""
+"""Small JSON-safe contracts for the ACP bridge."""
 
 from __future__ import annotations
 
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 
-MAX_ROOT_BYTES = 4096
-MAX_PROMPT_BYTES = 65536
-MAX_STDOUT_BYTES = 262144
-MAX_STDERR_BYTES = 262144
-MAX_REPORT_BYTES = 65536
-MAX_REPORT_FIELD_CHARS = 8192
+MAX_ROOT_BYTES = 4_096
+MAX_PROMPT_BYTES = 65_536
+MAX_FRAME_BYTES = 262_144
+MAX_TRANSCRIPT_BYTES = 1_048_576
+MAX_STDERR_BYTES = 262_144
+MAX_FINAL_MESSAGE_CHARS = 8_192
+MAX_EVENT_SUMMARIES = 128
+MAX_CHANGED_FILES = 1_024
 
 FAILURE_CODES = frozenset(
     {
@@ -24,30 +26,34 @@ FAILURE_CODES = frozenset(
         "GROK_EXEC_ERROR",
         "GROK_TIMEOUT",
         "GROK_CANCELLED",
-        "GROK_SANDBOX_ERROR",
         "GROK_EXIT_ERROR",
-        "GROK_REPORT_ERROR",
+        "ACP_PROTOCOL_ERROR",
+        "ACP_POLICY_ERROR",
+        "ACP_SANDBOX_ERROR",
+        "OUTPUT_OVERFLOW",
     }
 )
-
-REPORT_STATUSES = frozenset({"DONE", "DONE_WITH_CONCERNS", "BLOCKED"})
-REPORT_HEADERS = (
-    "STATUS",
-    "FILES_CHANGED",
-    "TESTS_RUN",
-    "RESULT",
-    "CONCERNS",
-)
 _PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"})
+_CHANGED_FILE_KINDS = frozenset({"added", "modified", "deleted", "renamed", "untracked"})
+_EVENT_KINDS = frozenset({"agent_message", "tool_call", "tool_update", "plan"})
+_EVENT_STATUSES = frozenset({"pending", "in_progress", "completed", "failed", "unknown"})
+_CREDENTIAL_MARKERS = (
+    "authorization:",
+    "bearer ",
+    "api_key=",
+    "apikey=",
+    "token=",
+    "secret=",
+    "password=",
+)
 
-_MODE_INSTRUCTIONS = {
-    "review": "Execution mode: review. Use the built-in read-only sandbox. Do not modify the repository.",
-    "task": "Execution mode: task. Use the built-in workspace sandbox. Make only the requested changes in the selected linked worktree.",
-}
+LiteralChangedKind = Literal["added", "modified", "deleted", "renamed", "untracked"]
+LiteralEventKind = Literal["agent_message", "tool_call", "tool_update", "plan"]
+LiteralEventStatus = Literal["pending", "in_progress", "completed", "failed", "unknown"]
 
 
 class BridgeFailure(Exception):
-    """A typed bridge failure that is safe to expose to the MCP caller."""
+    """Typed failure safe to expose to the MCP caller."""
 
     code: str
     message: str
@@ -57,9 +63,9 @@ class BridgeFailure(Exception):
         if not isinstance(code, str) or code not in FAILURE_CODES:
             raise ValueError(f"unknown bridge failure code: {code}")
         self.code = code
-        self.message = message
-        self.detail = message
-        super().__init__(message or code)
+        self.message = message or code
+        self.detail = self.message
+        super().__init__(self.message)
 
 
 @dataclass(frozen=True)
@@ -72,20 +78,66 @@ class ToolInput:
 
 
 @dataclass(frozen=True)
-class Report:
-    status: str
-    files_changed: str
-    tests_run: str
-    result: str
-    concerns: str
+class ChangedFile:
+    path: str
+    kind: LiteralChangedKind
 
     def to_dict(self) -> dict[str, str]:
+        return {"path": self.path, "kind": self.kind}
+
+
+@dataclass(frozen=True)
+class EventSummary:
+    kind: LiteralEventKind
+    status: LiteralEventStatus
+
+    def to_dict(self) -> dict[str, str]:
+        return {"kind": self.kind, "status": self.status}
+
+
+@dataclass(frozen=True)
+class ACPTurn:
+    stop_reason: str
+    final_message: str | None
+    event_summaries: tuple[EventSummary, ...]
+
+    def to_dict(self) -> dict[str, Any]:
         return {
-            "status": self.status,
-            "files_changed": self.files_changed,
-            "tests_run": self.tests_run,
-            "result": self.result,
-            "concerns": self.concerns,
+            "stop_reason": self.stop_reason,
+            "final_message": self.final_message,
+            "event_summaries": [event.to_dict() for event in self.event_summaries],
+        }
+
+
+@dataclass(frozen=True)
+class ACPCompletion:
+    stop_reason: str
+    final_message: str | None
+    event_summaries: tuple[EventSummary, ...]
+    changed_files: tuple[ChangedFile, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stop_reason": self.stop_reason,
+            "final_message": self.final_message,
+            "event_summaries": [event.to_dict() for event in self.event_summaries],
+            "changed_files": [changed.to_dict() for changed in self.changed_files],
+        }
+
+
+@dataclass(frozen=True)
+class BridgeResult:
+    outcome: Literal["ok", "error"]
+    code: str | None
+    result: ACPCompletion | None
+    artifacts: Mapping[str, str] | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "outcome": self.outcome,
+            "code": self.code,
+            "result": None if self.result is None else self.result.to_dict(),
+            "artifacts": None if self.artifacts is None else dict(self.artifacts),
         }
 
 
@@ -93,33 +145,37 @@ def _input_failure(message: str) -> BridgeFailure:
     return BridgeFailure("INVALID_INPUT", message)
 
 
-def _validate_text(value: Any, *, name: str, max_bytes: int) -> str:
+def _contains_control(value: str, *, allow_newlines: bool) -> bool:
+    allowed = {9, 10, 13} if allow_newlines else set()
+    return any(ord(char) < 32 and ord(char) not in allowed for char in value)
+
+
+def _validate_text(value: Any, *, name: str, max_bytes: int, allow_newlines: bool = False) -> str:
     if not isinstance(value, str):
         raise _input_failure(f"{name} must be a string")
     if not value:
         raise _input_failure(f"{name} must not be empty")
-    if "\x00" in value:
-        raise _input_failure(f"{name} must not contain NUL")
+    if "\x00" in value or _contains_control(value, allow_newlines=allow_newlines):
+        raise _input_failure(f"{name} contains a control character")
     try:
         encoded = value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise _input_failure(f"{name} is not valid UTF-8") from exc
     if len(encoded) > max_bytes:
         raise _input_failure(f"{name} exceeds its byte bound")
+    lowered = value.casefold()
+    if any(marker in lowered for marker in _CREDENTIAL_MARKERS):
+        raise _input_failure(f"{name} contains a credential marker")
     return value
 
 
 def parse_tool_input(value: Any) -> ToolInput:
-    """Validate the exact public tool input shape.
-
-    Root canonicalization and repository/worktree checks deliberately happen in
-    the runner, not in this contract layer.
-    """
-
     if not isinstance(value, dict) or set(value) != {"root", "prompt"}:
         raise _input_failure("input must contain exactly root and prompt")
     root = _validate_text(value["root"], name="root", max_bytes=MAX_ROOT_BYTES)
-    prompt = _validate_text(value["prompt"], name="prompt", max_bytes=MAX_PROMPT_BYTES)
+    prompt = _validate_text(
+        value["prompt"], name="prompt", max_bytes=MAX_PROMPT_BYTES, allow_newlines=True
+    )
     return ToolInput(root=root, prompt=prompt)
 
 
@@ -128,171 +184,142 @@ def _safe_artifacts(artifacts: Any) -> dict[str, str]:
         raise _input_failure("artifacts must be a mapping of safe paths")
     safe: dict[str, str] = {}
     for key, value in artifacts.items():
-        if not isinstance(key, str) or not key or "\x00" in key:
-            raise _input_failure("artifact keys must be non-empty strings")
+        if not isinstance(key, str) or not key or _contains_control(key, allow_newlines=False):
+            raise _input_failure("artifact keys must be safe strings")
         if isinstance(value, os.PathLike):
             value = os.fspath(value)
-        if (
-            not isinstance(value, str)
-            or not value.startswith("/")
-            or "\x00" in value
-            or "\n" in value
-            or "\r" in value
-        ):
+        if not isinstance(value, str) or not value.startswith("/"):
             raise _input_failure("artifact values must be absolute safe paths")
+        if _contains_control(value, allow_newlines=False) or "\x00" in value:
+            raise _input_failure("artifact values must not contain controls")
+        if any(part == ".." for part in value.split(os.sep)):
+            raise _input_failure("artifact value escapes its root")
+        try:
+            path = os.path.normpath(value)
+        except (TypeError, ValueError) as exc:
+            raise _input_failure("artifact value is invalid") from exc
+        if any(marker in value.casefold() for marker in _CREDENTIAL_MARKERS):
+            raise _input_failure("artifact value contains a credential marker")
         safe[key] = value
     return safe
+
+
+def _validate_event(event: Any) -> EventSummary:
+    if not isinstance(event, EventSummary):
+        raise _input_failure("event summaries must contain EventSummary values")
+    if event.kind not in _EVENT_KINDS or event.status not in _EVENT_STATUSES:
+        raise _input_failure("event summary value is invalid")
+    return event
+
+
+def _validate_changed(changed: Any) -> ChangedFile:
+    if not isinstance(changed, ChangedFile):
+        raise _input_failure("changed files must contain ChangedFile values")
+    if not isinstance(changed.path, str) or not changed.path or _contains_control(changed.path, allow_newlines=False):
+        raise _input_failure("changed file path is invalid")
+    try:
+        changed.path.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _input_failure("changed file path is not valid UTF-8") from exc
+    if changed.kind not in _CHANGED_FILE_KINDS:
+        raise _input_failure("changed file kind is invalid")
+    return changed
+
+
+def _validate_completion(completion: Any) -> ACPCompletion:
+    if not isinstance(completion, ACPCompletion):
+        raise _input_failure("result must contain an ACPCompletion")
+    if not isinstance(completion.stop_reason, str) or not completion.stop_reason:
+        raise _input_failure("stop reason is invalid")
+    try:
+        completion.stop_reason.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _input_failure("stop reason is not valid UTF-8") from exc
+    if _contains_control(completion.stop_reason, allow_newlines=False):
+        raise _input_failure("stop reason contains a control character")
+    if completion.final_message is not None:
+        _validate_text(
+            completion.final_message,
+            name="final message",
+            max_bytes=MAX_FINAL_MESSAGE_CHARS * 4,
+            allow_newlines=True,
+        )
+        if len(completion.final_message) > MAX_FINAL_MESSAGE_CHARS:
+            raise _input_failure("final message exceeds its character bound")
+    if not isinstance(completion.event_summaries, tuple) or len(completion.event_summaries) > MAX_EVENT_SUMMARIES:
+        raise _input_failure("event summaries exceed their bound")
+    for event in completion.event_summaries:
+        _validate_event(event)
+    if not isinstance(completion.changed_files, tuple) or len(completion.changed_files) > MAX_CHANGED_FILES:
+        raise _input_failure("changed files exceed their bound")
+    for changed in completion.changed_files:
+        _validate_changed(changed)
+    return completion
 
 
 def result_payload(
     outcome: str,
     code: str | None,
-    report: Report | None,
+    result: ACPCompletion | None,
     artifacts: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Build a JSON-safe result while enforcing success/failure invariants."""
+    """Build one safe JSON result and enforce success/failure invariants."""
 
     if outcome == "ok":
-        if code is not None or not isinstance(report, Report) or artifacts is None:
-            raise _input_failure("successful results require a report, null code, and artifacts")
+        if code is not None or result is None or artifacts is None:
+            raise _input_failure("successful results require a result, null code, and artifacts")
+        completion = _validate_completion(result)
         return {
             "outcome": "ok",
             "code": None,
-            "report": _validated_report_dict(report),
+            "result": completion.to_dict(),
             "artifacts": _safe_artifacts(artifacts),
         }
-
     if outcome == "error":
-        if not isinstance(code, str) or code not in FAILURE_CODES or report is not None:
-            raise _input_failure("failed results require one known code and no report")
+        if not isinstance(code, str) or code not in FAILURE_CODES or result is not None:
+            raise _input_failure("failed results require one known code and no result")
         if code in _PRE_RUN_FAILURE_CODES and artifacts is not None:
             raise _input_failure("pre-run failures must not expose artifacts")
-        safe_artifacts = None if artifacts is None else _safe_artifacts(artifacts)
         return {
             "outcome": "error",
             "code": code,
-            "report": None,
-            "artifacts": safe_artifacts,
+            "result": None,
+            "artifacts": None if artifacts is None else _safe_artifacts(artifacts),
         }
-
     raise _input_failure("outcome must be ok or error")
 
 
 def build_prompt(mode: str, user_prompt: str) -> str:
-    """Construct the deterministic child prompt for review or task mode."""
+    """Add only the mode boundary; ACP carries the user prompt itself."""
 
-    if not isinstance(mode, str) or mode not in _MODE_INSTRUCTIONS:
+    if mode == "review":
+        instruction = "Execution mode: review. Inspect only; do not modify the repository."
+    elif mode == "task":
+        instruction = "Execution mode: task. Make only the requested changes in this clean linked worktree."
+    else:
         raise _input_failure("mode must be review or task")
-    _validate_text(user_prompt, name="prompt", max_bytes=MAX_PROMPT_BYTES)
-
-    report_block = "\n".join(
-        (
-            "STATUS: DONE | DONE_WITH_CONCERNS | BLOCKED",
-            "FILES_CHANGED:",
-            "TESTS_RUN:",
-            "RESULT:",
-            "CONCERNS:",
-        )
-    )
-    return (
-        f"{user_prompt}\n\n"
-        f"{_MODE_INSTRUCTIONS[mode]}\n\n"
-        "Return a terminal report with exactly these headers in this order:\n"
-        f"{report_block}\n"
-    )
+    _validate_text(user_prompt, name="prompt", max_bytes=MAX_PROMPT_BYTES, allow_newlines=True)
+    return f"{instruction}\n\n{user_prompt}"
 
 
-def _report_failure(message: str) -> BridgeFailure:
-    return BridgeFailure("GROK_REPORT_ERROR", message)
-
-
-def _validated_report_dict(report: Report) -> dict[str, str]:
-    values: dict[str, Any] = {
-        "status": report.status,
-        "files_changed": report.files_changed,
-        "tests_run": report.tests_run,
-        "result": report.result,
-        "concerns": report.concerns,
-    }
-    if any(not isinstance(value, str) for value in values.values()):
-        raise _input_failure("report fields must be strings")
-    if values["status"] not in REPORT_STATUSES:
-        raise _input_failure("report status is invalid")
-    if any("\x00" in value for value in values.values()):
-        raise _input_failure("report fields must not contain NUL")
-    if any(len(value) > MAX_REPORT_FIELD_CHARS for value in values.values()):
-        raise _input_failure("report field exceeds its character bound")
-    return values
-
-
-def _header_value(line: str, header: str) -> str | None:
-    prefix = f"{header}:"
-    if not line.startswith(prefix):
-        return None
-    raw_value = line[len(prefix) :]
-    if len(raw_value) > MAX_REPORT_FIELD_CHARS:
-        raise _report_failure("report field exceeds its character bound")
-    return raw_value.strip()
-
-
-def parse_report(raw: bytes) -> Report:
-    """Parse one bounded five-header child report without exposing raw output."""
-
-    if not isinstance(raw, (bytes, bytearray, memoryview)):
-        raise _report_failure("report output must be bytes")
-    raw_bytes = bytes(raw)
-    if len(raw_bytes) > MAX_REPORT_BYTES:
-        raise _report_failure("report exceeds its byte bound")
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _report_failure("report is not valid UTF-8") from exc
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    if "\x00" in text:
-        raise _report_failure("report must not contain NUL")
-
-    lines = text.splitlines()
-    if not lines:
-        raise _report_failure("report is empty")
-
-    matches: list[tuple[int, list[str]]] = []
-    for start, line in enumerate(lines):
-        status = _header_value(line, "STATUS")
-        if status is None:
-            continue
-        expected = ["FILES_CHANGED", "TESTS_RUN", "RESULT", "CONCERNS"]
-        if status not in REPORT_STATUSES or start + 4 >= len(lines):
-            continue
-        values = [status]
-        valid = True
-        for offset, header in enumerate(expected, start=1):
-            value = _header_value(lines[start + offset], header)
-            if value is None:
-                valid = False
-                break
-            values.append(value)
-        if valid:
-            matches.append((start, values))
-
-    if len(matches) != 1:
-        raise _report_failure("report must contain exactly one ordered five-header block")
-
-    start, values = matches[0]
-    end = start + len(REPORT_HEADERS)
-    for index, line in enumerate(lines):
-        if start <= index < end:
-            continue
-        if any(line.startswith(f"{header}:") for header in REPORT_HEADERS):
-            raise _report_failure("report contains duplicate or header-like lines")
-
-    if any(len(value) > MAX_REPORT_FIELD_CHARS for value in values):
-        raise _report_failure("report field exceeds its character bound")
-
-    return Report(
-        status=values[0],
-        files_changed=values[1],
-        tests_run=values[2],
-        result=values[3],
-        concerns=values[4],
-    )
+__all__ = [
+    "ACPTurn",
+    "ACPCompletion",
+    "BridgeFailure",
+    "BridgeResult",
+    "ChangedFile",
+    "EventSummary",
+    "FAILURE_CODES",
+    "MAX_CHANGED_FILES",
+    "MAX_EVENT_SUMMARIES",
+    "MAX_FINAL_MESSAGE_CHARS",
+    "MAX_FRAME_BYTES",
+    "MAX_PROMPT_BYTES",
+    "MAX_ROOT_BYTES",
+    "MAX_STDERR_BYTES",
+    "MAX_TRANSCRIPT_BYTES",
+    "ToolInput",
+    "build_prompt",
+    "parse_tool_input",
+    "result_payload",
+]

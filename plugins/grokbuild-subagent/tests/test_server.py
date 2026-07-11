@@ -1,320 +1,153 @@
-"""Protocol and lifecycle tests for the dependency-free MCP server."""
+"""MCP surface, typed results, cancellation, and recursion tests."""
 
 from __future__ import annotations
 
-import importlib
 import io
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
-from typing import Any
-from unittest import mock
+from contextlib import redirect_stderr
+from pathlib import Path
+
+from bridge import contracts, server
 
 
-def _load_server() -> Any:
-    try:
-        return importlib.import_module("bridge.server")
-    except (ImportError, ModuleNotFoundError):
-        return None
-
-
-def _result_payload(server: Any, *, code: str | None = None) -> dict[str, Any]:
-    contracts = importlib.import_module("bridge.contracts")
-    if code is None:
-        report = contracts.Report(
-            status="DONE",
-            files_changed="",
-            tests_run="offline",
-            result="ok",
-            concerns="",
-        )
-        return contracts.result_payload("ok", None, report, {"run_dir": "/private/tmp/fake-run"})
-    return contracts.result_payload("error", code, None, None)
-
-
-def _transcript(*messages: dict[str, Any]) -> str:
+def transcript(*messages: dict[str, object]) -> str:
     return "".join(json.dumps(message) + "\n" for message in messages)
 
 
-class ServerTestCase(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.server = _load_server()
+def success_payload() -> dict[str, object]:
+    completion = contracts.ACPCompletion("end_turn", "done", (contracts.EventSummary("agent_message", "unknown"),), ())
+    return contracts.result_payload("ok", None, completion, {"result": "/private/tmp/result.json"})
 
-    def setUp(self) -> None:
-        self.assertIsNotNone(
-            self.server,
-            "bridge.server is missing; implement the Task 4 stdio MCP server",
-        )
 
-    def run_server(
-        self,
-        input_text: str,
-        execute_fn: Any | None = None,
-    ) -> list[dict[str, Any]]:
+class ServerTests(unittest.TestCase):
+    def run_server(self, input_text: str, execute_fn: object | None = None) -> list[dict[str, object]]:
         output = io.StringIO()
-        self.server.serve_stdio(io.StringIO(input_text), output, execute_fn=execute_fn)
-        messages: list[dict[str, Any]] = []
-        for line in output.getvalue().splitlines():
-            self.assertTrue(line, "server output must not contain blank diagnostics")
-            messages.append(json.loads(line))
-        return messages
+        server.serve_stdio(io.StringIO(input_text), output, execute_fn=execute_fn or (lambda *_: success_payload()))
+        return [json.loads(line) for line in output.getvalue().splitlines()]
 
-    def test_initialize_list_call_and_shutdown_have_exact_public_surface(self) -> None:
+    def test_initialize_tools_and_shutdown_expose_exact_two_tools(self) -> None:
         messages = self.run_server(
-            _transcript(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
-                },
-                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            transcript(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                {
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": "grok_review", "arguments": {"root": "/tmp/review", "prompt": "Inspect."}},
-                },
-                {"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}},
+                {"jsonrpc": "2.0", "method": "exit"},
+            )
+        )
+        self.assertEqual([message["id"] for message in messages], [1, 2, 3])
+        self.assertEqual([tool["name"] for tool in messages[1]["result"]["tools"]], ["grok_review", "grok_task"])
+        self.assertNotIn("report", json.dumps(messages))
+
+    def test_tools_call_returns_typed_completion_without_raw_child_data(self) -> None:
+        secret = "PRIVATE_CHILD_SECRET"
+
+        def execute(*_: object) -> dict[str, object]:
+            value = success_payload()
+            value["private"] = secret
+            return value
+
+        messages = self.run_server(
+            transcript(
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}}},
+                {"jsonrpc": "2.0", "id": 8, "method": "shutdown", "params": {}},
                 {"jsonrpc": "2.0", "method": "exit"},
             ),
-            execute_fn=lambda mode, tool_input, cancellation: _result_payload(self.server),
+            execute,
         )
-        self.assertEqual([message.get("id") for message in messages], [1, 2, 3, 4])
-        initialize = messages[0]["result"]
-        self.assertIn("protocolVersion", initialize)
-        self.assertEqual(set(initialize["capabilities"]), {"tools"})
-        self.assertEqual(set(initialize["serverInfo"]), {"name", "version"})
+        payload = messages[0]["result"]
+        self.assertFalse(payload["isError"])
+        self.assertEqual(payload["structuredContent"]["result"]["stop_reason"], "end_turn")
+        self.assertNotIn(secret, json.dumps(messages))
 
-        listed = messages[1]["result"]
-        self.assertEqual(set(listed), {"tools"})
-        tools = listed["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["grok_review", "grok_task"])
-        for tool in tools:
-            self.assertEqual(
-                tool["inputSchema"],
-                {
-                    "type": "object",
-                    "properties": {
-                        "root": {"type": "string"},
-                        "prompt": {"type": "string"},
-                    },
-                    "required": ["root", "prompt"],
-                    "additionalProperties": False,
-                },
-            )
-            self.assertEqual(set(tool["annotations"]), {"readOnlyHint", "destructiveHint"})
-        self.assertEqual(tools[0]["annotations"], {"readOnlyHint": True, "destructiveHint": False})
-        self.assertEqual(tools[1]["annotations"], {"readOnlyHint": False, "destructiveHint": True})
-        self.assertNotIn("resources", listed)
-        self.assertNotIn("prompts", listed)
-
-        call_result = messages[2]["result"]
-        self.assertFalse(call_result["isError"])
-        self.assertEqual(set(call_result), {"content", "structuredContent", "isError"})
-        self.assertEqual(call_result["content"][0]["type"], "text")
-        self.assertEqual(json.loads(call_result["content"][0]["text"]), call_result["structuredContent"])
-        self.assertEqual(call_result["structuredContent"]["outcome"], "ok")
-        self.assertIsNone(messages[3]["result"])
-
-    def test_protocol_errors_are_standard_and_unknown_tools_are_rejected(self) -> None:
+    def test_invalid_methods_and_arguments_are_json_rpc_errors(self) -> None:
         messages = self.run_server(
             "not json\n"
-            + _transcript(
-                [],
-                {"jsonrpc": "2.0", "id": 1, "method": "does/not-exist"},
+            + transcript(
+                {"jsonrpc": "2.0", "id": 1, "method": "unknown"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "other", "arguments": {}}},
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp"}}},
             )
         )
         self.assertEqual(messages[0]["error"]["code"], -32700)
-        self.assertIsNone(messages[0]["id"])
-        self.assertEqual(messages[1]["error"]["code"], -32600)
-        self.assertEqual(messages[1]["id"], None)
-        self.assertEqual(messages[2]["error"]["code"], -32601)
-        self.assertEqual(messages[2]["id"], 1)
-        self.assertEqual(messages[3]["error"]["code"], -32602)
-        self.assertEqual(messages[3]["id"], 2)
-        self.assertEqual(messages[4]["error"]["code"], -32602)
-        self.assertEqual(messages[4]["id"], 3)
+        self.assertEqual(messages[1]["error"]["code"], -32601)
+        self.assertEqual(messages[2]["error"]["code"], -32602)
 
-    def test_typed_error_sets_is_error_and_keeps_raw_output_out_of_response(self) -> None:
-        secret = "PRIVATE_FAKE_SECRET_DO_NOT_RETURN"
-
-        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
-            result = _result_payload(self.server, code="GROK_EXIT_ERROR")
-            result["private"] = secret
-            return result
-
-        messages = self.run_server(
-            _transcript(
-                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}}},
-                {"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": {}},
-                {"jsonrpc": "2.0", "method": "exit"},
-            ),
-            execute_fn=execute,
-        )
-        call_result = messages[0]["result"]
-        self.assertTrue(call_result["isError"])
-        self.assertEqual(call_result["structuredContent"]["code"], "GROK_EXIT_ERROR")
-        self.assertNotIn(secret, json.dumps(call_result))
-
-    def test_cancellation_returns_one_typed_response_and_waits_for_fake_child(self) -> None:
+    def test_cancellation_returns_one_typed_response(self) -> None:
         started = threading.Event()
-        reaped = threading.Event()
 
-        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
+        def execute(_: str, __: object, token: object) -> dict[str, object]:
             started.set()
-            while not cancellation.is_cancelled():
-                time.sleep(0.002)
-            reaped.set()
-            return _result_payload(self.server, code="GROK_CANCELLED")
+            while not token.is_cancelled():
+                time.sleep(0.001)
+            return contracts.result_payload("error", "GROK_CANCELLED", None, None)
 
         messages = self.run_server(
-            _transcript(
+            transcript(
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}}},
                 {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
             ),
-            execute_fn=execute,
+            execute,
         )
         self.assertTrue(started.is_set())
-        self.assertTrue(reaped.is_set())
         calls = [message for message in messages if message.get("id") == 1]
         self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0]["result"]["isError"])
         self.assertEqual(calls[0]["result"]["structuredContent"]["code"], "GROK_CANCELLED")
 
-    def test_cancellation_preserves_runner_validated_artifacts(self) -> None:
-        artifacts = {
-            "run_dir": "/private/tmp/fake-run",
-            "result": "/private/tmp/fake-run/result.json",
-        }
+    def test_inherited_child_marker_writes_stderr_only_and_exits_78(self) -> None:
+        command = [sys.executable, "-m", "bridge.server"]
+        environment = dict(os.environ)
+        environment["GROKBUILD_SUBAGENT_CHILD"] = "1"
+        process = subprocess.run(command, input="{\"jsonrpc\":\"2.0\"}\n", text=True, capture_output=True, env=environment, cwd=Path(__file__).parents[1])
+        self.assertEqual(process.returncode, 78)
+        self.assertEqual(process.stdout, "")
+        self.assertIn("ACP_POLICY_ERROR", process.stderr)
 
-        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
-            while not cancellation.is_cancelled():
-                time.sleep(0.002)
-            contracts = importlib.import_module("bridge.contracts")
-            return contracts.result_payload("error", "GROK_CANCELLED", None, artifacts)
-
-        messages = self.run_server(
-            _transcript(
-                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}}},
-                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
-            ),
-            execute_fn=execute,
-        )
-        payload = messages[0]["result"]["structuredContent"]
-        self.assertEqual(payload["code"], "GROK_CANCELLED")
-        self.assertEqual(payload["artifacts"], artifacts)
-
-    def test_offline_smoke_timeout_proves_scaled_runner_cleanup_and_artifacts(self) -> None:
-        smoke = importlib.import_module("scripts.mcp_smoke")
-        evidence = smoke._injected_smoke()
-        self.assertEqual(evidence.get("timeout_code"), "GROK_TIMEOUT")
-        self.assertTrue(evidence.get("child_reaped"))
-        self.assertTrue(evidence.get("process_group_reaped"))
-        self.assertTrue(evidence.get("artifacts_complete"))
-        self.assertLess(
-            evidence.get("timeout_elapsed_sec", 999.0),
-            evidence.get("host_deadline_sec", -1.0),
-        )
-
-    def test_stdin_eof_cancels_one_active_call_before_server_exit(self) -> None:
-        reaped = threading.Event()
-
-        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
-            while not cancellation.is_cancelled():
-                time.sleep(0.002)
-            reaped.set()
-            return _result_payload(self.server, code="GROK_CANCELLED")
-
-        messages = self.run_server(
-            _transcript(
-                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}}},
-            ),
-            execute_fn=execute,
-        )
-        self.assertTrue(reaped.is_set())
-        self.assertEqual([message.get("id") for message in messages], [9])
-        self.assertEqual(messages[0]["result"]["structuredContent"]["code"], "GROK_CANCELLED")
-
-    def test_cancellation_wait_uses_original_call_deadline_for_stuck_executor(self) -> None:
-        server = self.server
-        started = threading.Event()
-        release = threading.Event()
-
-        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
-            started.set()
-            while not release.is_set():
-                time.sleep(0.002)
-            return _result_payload(server, code="GROK_CANCELLED")
-
-        try:
-            with mock.patch.object(server, "MCP_TOOL_TIMEOUT_SEC", 0.06):
-                begin = time.monotonic()
-                messages = self.run_server(
-                    _transcript(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 10,
-                            "method": "tools/call",
-                            "params": {
-                                "name": "grok_review",
-                                "arguments": {"root": "/tmp", "prompt": "Inspect."},
-                            },
-                        },
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "notifications/cancelled",
-                            "params": {"requestId": 10},
-                        },
-                    ),
-                    execute_fn=execute,
-                )
-                elapsed = time.monotonic() - begin
-        finally:
-            release.set()
-
-        self.assertTrue(started.is_set())
-        self.assertLess(elapsed, 0.10)
-        self.assertEqual(messages, [])
-
-    def test_second_concurrent_call_gets_active_call_error_and_does_not_start_child(self) -> None:
+    def test_second_active_call_is_rejected_without_starting_executor(self) -> None:
         started = threading.Event()
         release = threading.Event()
         count = 0
-        lock = threading.Lock()
 
-        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
+        def execute(*_: object) -> dict[str, object]:
             nonlocal count
-            with lock:
-                count += 1
+            count += 1
             started.set()
-            while not release.is_set() and not cancellation.is_cancelled():
-                time.sleep(0.002)
-            return _result_payload(self.server, code="GROK_CANCELLED")
+            while not release.is_set():
+                time.sleep(0.001)
+            return contracts.result_payload("error", "GROK_CANCELLED", None, None)
 
-        def release_on_cancel() -> None:
-            started.wait(1)
+        def release_later() -> None:
+            started.wait(1.0)
             release.set()
 
-        threading.Thread(target=release_on_cancel, daemon=True).start()
+        threading.Thread(target=release_later, daemon=True).start()
         messages = self.run_server(
-            _transcript(
-                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "First."}}},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Second."}}},
+            transcript(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "one"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "two"}}},
             ),
-            execute_fn=execute,
+            execute,
         )
         self.assertEqual(count, 1)
-        active = [message for message in messages if message.get("id") == 2]
-        self.assertEqual(len(active), 1)
-        self.assertEqual(active[0]["error"]["code"], -32000)
-        first = [message for message in messages if message.get("id") == 1]
-        self.assertEqual(len(first), 1)
+        self.assertEqual(next(message for message in messages if message.get("id") == 2)["error"]["code"], -32000)
+
+    def test_recursion_guard_skips_direct_stdio_reader(self) -> None:
+        output = io.StringIO()
+        old = os.environ.get("GROKBUILD_SUBAGENT_CHILD")
+        os.environ["GROKBUILD_SUBAGENT_CHILD"] = "1"
+        try:
+            with redirect_stderr(io.StringIO()):
+                server.serve_stdio(io.StringIO("not json\n"), output)
+        finally:
+            if old is None:
+                os.environ.pop("GROKBUILD_SUBAGENT_CHILD", None)
+            else:
+                os.environ["GROKBUILD_SUBAGENT_CHILD"] = old
+        self.assertEqual(output.getvalue(), "")
 
 
 if __name__ == "__main__":

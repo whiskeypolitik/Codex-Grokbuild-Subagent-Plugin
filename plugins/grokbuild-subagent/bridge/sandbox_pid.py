@@ -151,6 +151,17 @@ def git_status(root: Path | str) -> bytes:
     )
 
 
+def run_bounded_git(
+    root: Path | str,
+    *args: str,
+    max_bytes: int | None = None,
+    timeout: float = GIT_TIMEOUT_SECONDS,
+) -> bytes:
+    """Public bounded Git helper for runner validation and status capture."""
+
+    return _run_bounded_git(root, *args, max_bytes=max_bytes, timeout=timeout)
+
+
 def status_bytes(root: Path | str) -> bytes:
     return git_status(root)
 
@@ -344,6 +355,7 @@ __all__ = [
     "git_inventory",
     "git_status",
     "reject_fail_open_warning",
+    "run_bounded_git",
     "select_probe_file",
     "status_bytes",
     "validate_git_root",

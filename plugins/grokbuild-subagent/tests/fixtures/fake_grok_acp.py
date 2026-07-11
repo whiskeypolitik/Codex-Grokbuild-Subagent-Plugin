@@ -1,5 +1,5 @@
 #!/opt/homebrew/bin/python3
-"""Small deterministic ACP v1 peer used only by Gate 1 tests."""
+"""Small deterministic ACP v1 peer used only by offline Gate 2 tests."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 MODE = os.environ.get("FAKE_ACP_MODE", "success")
 FRAMES = Path(os.environ.get("FAKE_ACP_FRAMES", "/private/tmp/fake-acp-frames.ndjson"))
 DESCENDANT = Path(os.environ.get("FAKE_ACP_DESCENDANT_PID", "/private/tmp/fake-acp-descendant.pid"))
+ENVIRONMENT = os.environ.get("FAKE_ACP_ENVIRONMENT")
 SESSION_ID = "runtime-session" if MODE == "non_default" else "session-1"
 
 
@@ -38,6 +39,17 @@ def record(frame: dict[str, object]) -> None:
 
 
 def main() -> int:
+    if ENVIRONMENT:
+        Path(ENVIRONMENT).write_text(
+            json.dumps(
+                {
+                    "GROK_SANDBOX": os.environ.get("GROK_SANDBOX"),
+                    "GROKBUILD_SUBAGENT_CHILD": os.environ.get("GROKBUILD_SUBAGENT_CHILD"),
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
     initialize = read()
     if initialize is None:
         return 0

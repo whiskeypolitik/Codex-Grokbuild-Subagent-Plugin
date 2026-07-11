@@ -1,207 +1,94 @@
 # GrokBuild Subagent
 
-GrokBuild Subagent is a trusted personal Codex plugin. It delegates bounded
-review or implementation work to the local GrokBuild CLI while keeping the
-Codex-facing result typed and secret-safe. The bridge provides complete Grok
-access through Grok's normal complete tool surface; it does not add an
-allowlist, deny list, capability
-disabler, or turn cap.
-
-The public MCP surface is exactly two tools:
-
-- `grok_review`: read-only investigation in Grok's built-in `read-only`
-  sandbox. The source `.mcp.json` sets `approval_mode: "approve"`, so a review
-  has zero Codex approval prompts.
-- `grok_task`: bounded implementation in Grok's built-in `workspace` sandbox.
-  The source `.mcp.json` sets `approval_mode: "prompt"`, so there is exactly
-  one Codex approval before the child starts. After that approval the bridge
-  adds task-only `--always-approve` to the Grok command.
-
-The source `.mcp.json` also declares `default_tools_approval_mode: "prompt"`.
-There are zero review approvals and exactly one Codex approval before
-`--always-approve` for a task. The source approval fields above are checked
-from `.mcp.json`. The command `codex mcp get --json` does not expose approval modes.
-Its saved output is only evidence
-for observable transport fields and approval correctness comes from the source
-inspection plus live prompt/event counts.
+GrokBuild Subagent is a dependency-free trusted local bridge. Its public MCP
+surface is exactly `grok_review` and `grok_task`. Both calls create one fresh
+Grok child and one ACP v1 session; an ACP failure is typed and never retried
+through another transport.
 
 ## Runtime contract
 
-The companion server uses `/opt/homebrew/bin/python3 -m bridge.server` from
-the fixed plugin cwd:
+Production uses `/opt/homebrew/bin/python3` and the standard library only. The
+child command is exactly:
 
 ```text
-/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
+/Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio
 ```
 
-The source `.mcp.json` has `startup_timeout_sec: 30` and
-`tool_timeout_sec: 300`. The runner uses these fixed lifecycle constants:
+The command runs with `shell=False`, the canonical Git worktree as `cwd`,
+stdin/stdout/stderr pipes, and a new process group. The prompt travels over
+ACP. Grok keeps its complete normal capability surface; the bridge adds no
+tool filters, capability disablers, hooks, or internal turn cap.
 
-```text
-DEFAULT_WALL_TIMEOUT_SEC = 240
-CLEANUP_RESERVE_SEC = 60
-TERMINATION_GRACE_SEC = 5
-240 + 60 = 300
-```
+`grok_review` has source approval mode `approve` (zero outer approvals) and
+sets `GROK_SANDBOX=read-only`. `grok_task` has source approval mode `prompt`
+(one outer approval), removes any inherited `GROK_SANDBOX`, and keeps the
+child's `--always-approve` behavior. Both child environments set
+`GROKBUILD_SUBAGENT_CHILD=1`; the parent environment is unchanged.
 
-The child deadline is 240 seconds. The fixed 60-second cleanup reserve covers
-TERM-to-KILL escalation, process-group reaping, bounded artifact writes, and
-result serialization before the 300-second MCP host deadline. Tests use a
-deterministic scaled fake-child proof and assert termination, reaping, and
-artifact/result completion before the scaled host deadline.
+Review requires the canonical top level of an existing Git worktree. One
+bounded `git ls-files -z --cached` inventory selects the first existing regular
+tracked probe file by raw path bytes. Exactly three checks bind the same child
+PID: after spawn, after `session/new`, and immediately before `session/prompt`.
+Each check verifies root and probe reads are allowed and root/probe writes are
+denied. Review compares bounded porcelain status bytes before spawn and after
+cleanup. Task requires a clean linked worktree immediately before spawn and
+derives changed paths from one bounded post-run status.
 
-The fixed executable is:
+The child deadline is 240 seconds and the host deadline is 300 seconds. One
+cleanup path closes stdin, sends at most one ACP cancel on failures, terminates
+the process group with TERM/KILL as needed, reaps descendants, and joins all
+readers before the original host deadline.
 
-```text
-/Users/andrewgordon/.grok/bin/grok
-```
+## Safe results and artifacts
 
-Before launch the bridge checks that it is executable and records its observed
-non-empty version. Every run also records the canonical selected root, prompt
-file path, complete argv, and version in private provenance.
+Results contain only a bounded `ACPCompletion`: stop reason, sanitized final
+message, fixed event summaries, and safe task changed paths. Tool titles,
+arguments, locations, raw input/output, prompts, session IDs, environment
+values, child frames, stderr, and secrets never cross MCP.
 
-For a canonical root and prompt file, the complete ordered argv is:
-
-```text
-review = [
-  "/Users/andrewgordon/.grok/bin/grok",
-  "--cwd", "<canonical-root>",
-  "--prompt-file", "<absolute-prompt-file>",
-  "--output-format", "plain",
-  "--sandbox", "read-only",
-]
-
-task = [
-  "/Users/andrewgordon/.grok/bin/grok",
-  "--cwd", "<canonical-root>",
-  "--prompt-file", "<absolute-prompt-file>",
-  "--output-format", "plain",
-  "--sandbox", "workspace",
-  "--always-approve",
-]
-```
-
-The bridge launches with `shell=False`, `stdin=DEVNULL`, the canonical root as
-`cwd`, and a new process group. It never passes `--tools`,
-`--disallowed-tools`, `--deny`, a web/MCP/memory/subagent disabler, or an
-internal turn cap.
-
-The exact sandbox/output flags are `--sandbox read-only`, `--sandbox workspace`,
-and `--output-format plain`.
-
-The user task appears first in the prompt, followed by exactly one mode
-instruction and this terminal report contract:
-
-```text
-STATUS: DONE | DONE_WITH_CONCERNS | BLOCKED
-FILES_CHANGED:
-TESTS_RUN:
-RESULT:
-CONCERNS:
-```
-
-Only these five headers and the three statuses are parsed. Child stdout and
-stderr remain private and bounded. The exact fail-open warning
-`Sandbox could not be applied, continuing without sandbox` maps to
-`GROK_SANDBOX_ERROR`.
-
-Review accepts an existing canonical directory. Task additionally requires a
-canonical, clean, linked Git worktree and repeats that validation immediately
-before launch. The bridge never creates, resets, cleans, deletes, stashes, or
-promotes worktrees.
-
-Private run artifacts live below:
+Private artifacts remain under:
 
 ```text
 $HOME/Library/Application Support/grokbuild-subagent/runs
 ```
 
-Run directories use mode `0700`; files use mode `0600`. Results disclose only
-safe artifact paths and the parsed report. Raw child output, prompts, secrets,
-and environment values are not returned. Timeouts, cancellation, client
-disconnect, and process-group reaping return typed failures such as
-`GROK_TIMEOUT` and `GROK_CANCELLED`.
+Run directories are mode `0700`; `prompt.txt`, `transcript.ndjson`,
+`stderr.txt`, `provenance.json`, and `result.json` are mode `0600`. The
+inherited child marker blocks recursive bridge startup with `ACP_POLICY_ERROR`
+and exit 78 before stdin is read.
 
-Normal Grok session files may remain under Grok's own state. The bridge does
-not manage persistent sessions.
+## Offline Gate 2 checks
 
-## Offline checks
-
-Run these commands from the plugin directory. They use offline fake-child tests
-and never invoke live Grok:
+Run from this plugin directory:
 
 ```bash
-/opt/homebrew/bin/python3 -m unittest -v tests.test_docs
-/opt/homebrew/bin/python3 -m unittest discover -s /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/tests -v
-/opt/homebrew/bin/python3 /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/scripts/mcp_smoke.py
-/opt/homebrew/bin/python3 /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent/scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
-/Users/andrewgordon/Projects/grok-codex-plugin/.venv/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
+/opt/homebrew/bin/python3 -m unittest discover -s tests -v
+/opt/homebrew/bin/python3 -m unittest -v tests.test_docs tests.test_plugin_metadata
+/opt/homebrew/bin/python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
+/opt/homebrew/bin/python3 scripts/mcp_smoke.py
+git diff --check
 ```
 
-The policy checker accepts exactly one `codex mcp get --json` path and checks
-only fields that transport output emits: serialized server name
-`grokbuild-subagent`, enabled/disabled state, stdio command/args/env/env_vars/cwd,
-`startup_timeout_sec: 30.0`, `tool_timeout_sec: 300.0`, the exact two enabled
-tools, and a present `disabled_tools: null`. It does not infer source approval
-settings.
+The fake ACP peer keeps both pipes open after a successful response and spawns
+a descendant. Smoke and unit tests assert that the process group, descendant,
+pipes, and reader/watcher threads are gone. No live Grok call is made by these
+checks.
 
-## Install from the repository marketplace
+## Installation and acceptance gates
 
-After offline tests and validation pass, the repository marketplace is an
-explicit non-default marketplace, so add its repository root once:
+Install the repository marketplace and plugin with the host's normal plugin
+commands, then start a new host thread after a cachebuster update:
 
 ```bash
 /Applications/ChatGPT.app/Contents/Resources/codex plugin marketplace add /Users/andrewgordon/Projects/grok-codex-plugin
-MARKETPLACE_NAME="$(/opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/read_marketplace_name.py --marketplace-path /Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json)"
-/Applications/ChatGPT.app/Contents/Resources/codex plugin add "grokbuild-subagent@$MARKETPLACE_NAME"
-```
-
-The default personal marketplace at `~/.agents/plugins/marketplace.json` is
-implicit; do not run `codex plugin marketplace add` for that default path.
-The generic reinstall form is `codex plugin add <plugin>@<marketplace>`; for
-this plugin it is `codex plugin add grokbuild-subagent@<marketplace>`.
-Verify plugin visibility from two unrelated repository roots before live use.
-
-## Updating and cachebusters
-
-Use the plugin-creator helper instead of hand-editing external
-`marketplace.json` or `config.toml`:
-
-```bash
 /opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
 MARKETPLACE_NAME="$(/opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/read_marketplace_name.py --marketplace-path /Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json)"
 /Applications/ChatGPT.app/Contents/Resources/codex plugin add "grokbuild-subagent@$MARKETPLACE_NAME"
 ```
 
-Preserve the existing version prefix. `update_plugin_cachebuster.py` replaces
-exactly one `+codex.` suffix; it never appends another suffix. For example,
-`0.1.0+codex.old` becomes
-`0.1.0+codex.new`; it does not append another suffix or increment the base
-version. Reinstall from the same marketplace, then start a new thread so Codex
-loads the updated MCP server and tools.
-
-## Live smoke order
-
-Live acceptance is deliberately after the offline gate:
-
-1. Confirm the policy checker, full offline discovery, MCP smoke, and plugin
-   validator pass without a model call.
-2. From two unrelated repository roots, confirm the installed plugin is
-   visible.
-3. Run a `grok_review` smoke in a disposable repository. Observe zero Codex
-   approval prompts, built-in `read-only`, a parsed five-header report, safe
-   artifact paths, and no mutation.
-4. Run a `grok_task` smoke in a clean disposable linked worktree. Observe
-   exactly one approval before the child starts, built-in `workspace`,
-   task-only `--always-approve`, one changed worktree, an unchanged primary
-   checkout, and independent test/command verification.
-
-Do not manufacture live cancellation, disconnect, timeout, reaping, or
-fail-open triggers; the deterministic fake-child tests cover those paths.
-
-## V1 exclusions
-
-V1 does not implement ACP translation, hooks, apps, external services,
-publication infrastructure, automatic worktree management, custom sandboxing,
-fake HOME/GROK_HOME state, generalized policy engines, approval-probe plugins,
-or bridge-managed persistent sessions.
+Gate 1 is
+the isolated ACP client and sandbox probe. Gate 2 is this single atomic
+production cutover. Gate 3 reinstalls the plugin and performs operator-owned
+live review/task acceptance in a clean linked-worktree fixture. Gate 3 records
+review approvals `0` and task approvals `1`; if the task approval is not
+visible, acceptance is `BLOCKED` rather than inferred.

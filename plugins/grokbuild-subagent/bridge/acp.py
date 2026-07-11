@@ -16,9 +16,10 @@ import signal
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
+
+from .contracts import ACPTurn, EventSummary
 
 
 MAX_FRAME_BYTES = 262_144
@@ -80,19 +81,6 @@ class ACPError(Exception):
         self.code = code
         self.message = message or code
         super().__init__(self.message)
-
-
-@dataclass(frozen=True)
-class EventSummary:
-    kind: str
-    status: str
-
-
-@dataclass(frozen=True)
-class ACPTurn:
-    stop_reason: str
-    final_message: str | None
-    event_summaries: tuple[EventSummary, ...]
 
 
 class CancellationToken:

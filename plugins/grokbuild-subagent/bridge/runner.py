@@ -1,13 +1,9 @@
-"""Bounded, dependency-free GrokBuild child runner.
-
-The runner owns only validation, private run artifacts, and one fresh Grok
-process.  MCP protocol handling belongs to the server task.
-"""
+"""ACP-only Grok child runner with bounded validation and cleanup."""
 
 from __future__ import annotations
 
-import errno
 import json
+import ctypes
 import os
 import signal
 import stat
@@ -17,31 +13,31 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from . import acp, sandbox_pid
 from .contracts import (
-    MAX_ROOT_BYTES,
-    MAX_PROMPT_BYTES,
-    MAX_STDERR_BYTES,
-    MAX_STDOUT_BYTES,
+    ACPCompletion,
+    ACPTurn,
     BridgeFailure,
-    Report,
-    build_prompt,
-    parse_report,
-    parse_tool_input,
+    ChangedFile,
+    EventSummary,
+    MAX_PROMPT_BYTES,
+    MAX_ROOT_BYTES,
     result_payload,
+    build_prompt,
+    parse_tool_input,
 )
 
 
 GROK_BIN = Path("/Users/andrewgordon/.grok/bin/grok")
+ACP_COMMAND = [str(GROK_BIN), "agent", "--no-leader", "--always-approve", "stdio"]
 MCP_TOOL_TIMEOUT_SEC = 300
 DEFAULT_WALL_TIMEOUT_SEC = 240
 CLEANUP_RESERVE_SEC = 60
 TERMINATION_GRACE_SEC = 5
-GROK_FAIL_OPEN_WARNING = "Sandbox could not be applied, continuing without sandbox"
+GROK_FAIL_OPEN_WARNING = sandbox_pid.FAIL_OPEN_WARNING
 
-_VERSION_TIMEOUT_SEC = 10
-_STREAM_CHUNK_BYTES = 65536
 _ARTIFACT_DIR_MODE = 0o700
 _ARTIFACT_FILE_MODE = 0o600
 _RUNS_RELATIVE = Path("Library") / "Application Support" / "grokbuild-subagent" / "runs"
@@ -50,6 +46,52 @@ _PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WO
 
 def _failure(code: str, message: str = "") -> BridgeFailure:
     return BridgeFailure(code, message)
+
+
+class CancellationToken:
+    """Cancellation token shared by MCP and ACP lifecycle code."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._callbacks: list[Callable[[], Any]] = []
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def add_callback(self, callback: Callable[[], Any]) -> None:
+        if not callable(callback):
+            raise TypeError("cancellation callback must be callable")
+        with self._lock:
+            if not self._event.is_set():
+                self._callbacks.append(callback)
+                return
+        try:
+            callback()
+        except Exception:
+            pass
+
+    register_callback = add_callback
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._event.set()
+            callbacks = tuple(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def disconnect(self) -> None:
+        self.cancel()
 
 
 def _canonical_directory(raw_root: Any, code: str) -> Path:
@@ -62,355 +104,163 @@ def _canonical_directory(raw_root: Any, code: str) -> Path:
     try:
         if len(raw_root.encode("utf-8")) > MAX_ROOT_BYTES:
             raise _failure(code, "root exceeds its byte bound")
-    except UnicodeEncodeError as exc:
-        raise _failure(code, "root is not valid UTF-8") from exc
-    try:
         path = Path(raw_root).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except BridgeFailure:
+        raise
+    except (OSError, RuntimeError, UnicodeError, ValueError) as exc:
         raise _failure(code, "root is not an existing directory") from exc
     if not path.is_dir():
         raise _failure(code, "root is not an existing directory")
     return path
 
 
-def validate_review_root(raw_root: Any) -> Path:
-    """Return a canonical existing directory for read-only review."""
+def _sandbox_failure(error: sandbox_pid.SandboxError) -> BridgeFailure:
+    code = error.code if error.code in {"INVALID_ROOT", "INVALID_WORKTREE", "ACP_SANDBOX_ERROR", "OUTPUT_OVERFLOW"} else "ACP_SANDBOX_ERROR"
+    return _failure(code, "sandbox or bounded Git validation failed")
 
-    return _canonical_directory(raw_root, "INVALID_ROOT")
 
-
-def _git_output(root: Path, *args: str, deadline: float | None = None) -> str:
-    timeout = 10.0
-    if deadline is not None:
-        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
-        if timeout <= 0:
-            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during worktree validation")
+def _git_text(root: Path, *args: str, max_bytes: int = sandbox_pid.MAX_GIT_STATUS_BYTES) -> str:
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(root), *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            check=False,
-            timeout=timeout,
-            text=True,
-        )
-    except subprocess.TimeoutExpired as exc:
-        if deadline is not None and time.monotonic() >= deadline:
-            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during worktree validation") from exc
-        raise _failure("INVALID_WORKTREE", "git worktree validation timed out") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise _failure("INVALID_WORKTREE", "git worktree validation failed") from exc
-    if completed.returncode != 0:
-        raise _failure("INVALID_WORKTREE", "git worktree validation failed")
-    return completed.stdout.strip()
+        raw = sandbox_pid.run_bounded_git(root, *args, max_bytes=max_bytes)
+    except sandbox_pid.SandboxError as error:
+        raise _sandbox_failure(error) from error
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise _failure("INVALID_WORKTREE", "Git output is not valid UTF-8") from exc
+
+
+def validate_review_root(raw_root: Any) -> Path:
+    """Require the canonical top level of a Git worktree."""
+
+    root = _canonical_directory(raw_root, "INVALID_ROOT")
+    try:
+        return sandbox_pid.validate_git_root(root)
+    except sandbox_pid.SandboxError as error:
+        raise _sandbox_failure(error) from error
 
 
 def validate_linked_worktree(raw_root: Any, *, deadline: float | None = None) -> Path:
-    """Validate a canonical, clean, linked Git worktree without mutation."""
+    """Require a canonical, clean, linked worktree without mutation."""
 
+    del deadline
     root = _canonical_directory(raw_root, "INVALID_WORKTREE")
     control = root / ".git"
-    if control.is_dir() or not control.is_file():
+    if not control.is_file() or control.is_symlink():
         raise _failure("INVALID_WORKTREE", "root is not a linked worktree")
     try:
-        control_text = control.read_text(encoding="utf-8")
+        lines = control.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
         raise _failure("INVALID_WORKTREE", "worktree control file is unreadable") from exc
-    control_lines = control_text.splitlines()
-    if not control_lines or any(line.strip() for line in control_lines[1:]):
+    if len(lines) != 1 or not lines[0].startswith("gitdir:"):
         raise _failure("INVALID_WORKTREE", "worktree control file is malformed")
-    first_line = control_lines[0]
-    if not first_line.startswith("gitdir:"):
-        raise _failure("INVALID_WORKTREE", "worktree control file is malformed")
-    target_text = first_line[len("gitdir:") :].strip()
-    if not target_text:
-        raise _failure("INVALID_WORKTREE", "worktree control file is malformed")
-    target_path = Path(target_text)
-    if not target_path.is_absolute():
-        target_path = root / target_path
+    target = Path(lines[0][len("gitdir:") :].strip())
+    if not target:
+        raise _failure("INVALID_WORKTREE", "worktree control target is missing")
+    if not target.is_absolute():
+        target = root / target
     try:
-        target_path = target_path.resolve(strict=True)
+        target = target.resolve(strict=True)
     except (OSError, RuntimeError, ValueError) as exc:
         raise _failure("INVALID_WORKTREE", "worktree control target is missing") from exc
-    if not target_path.is_dir():
+    if not target.is_dir():
         raise _failure("INVALID_WORKTREE", "worktree control target is not a directory")
-
-    show_top = _git_output(root, "rev-parse", "--show-toplevel", deadline=deadline)
     try:
-        if Path(show_top).resolve(strict=True) != root:
-            raise _failure("INVALID_WORKTREE", "root is not the worktree top level")
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise _failure("INVALID_WORKTREE", "worktree top level is invalid") from exc
-    if _git_output(root, "rev-parse", "--is-inside-work-tree", deadline=deadline) != "true":
-        raise _failure("INVALID_WORKTREE", "root is not inside a worktree")
-    if _git_output(root, "rev-parse", "--is-bare-repository", deadline=deadline) == "true":
+        canonical = sandbox_pid.validate_git_root(root)
+    except sandbox_pid.SandboxError as error:
+        raise _sandbox_failure(error) from error
+    if canonical != root:
+        raise _failure("INVALID_WORKTREE", "root is not the worktree top level")
+    if _git_text(root, "rev-parse", "--is-bare-repository") == "true":
         raise _failure("INVALID_WORKTREE", "bare repositories are not linked worktrees")
-    common_text = _git_output(root, "rev-parse", "--git-common-dir", deadline=deadline)
+    common = Path(_git_text(root, "rev-parse", "--git-common-dir"))
+    if not common.is_absolute():
+        common = root / common
     try:
-        common_dir = Path(common_text).expanduser()
-        if not common_dir.is_absolute():
-            common_dir = root / common_dir
-        common_dir = common_dir.resolve(strict=True)
-        worktrees_dir = (common_dir / "worktrees").resolve(strict=False)
-        if not target_path.is_relative_to(worktrees_dir):
-            raise _failure("INVALID_WORKTREE", "worktree control target is not linked")
+        common = common.resolve(strict=True)
     except (OSError, RuntimeError, ValueError) as exc:
-        if isinstance(exc, BridgeFailure):
-            raise
-        raise _failure("INVALID_WORKTREE", "linked worktree metadata is invalid") from exc
-    status = _git_output(
-        root,
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
-        deadline=deadline,
-    )
+        raise _failure("INVALID_WORKTREE", "Git common directory is invalid") from exc
+    if not target.is_relative_to((common / "worktrees").resolve(strict=False)):
+        raise _failure("INVALID_WORKTREE", "worktree control target is not linked")
+    try:
+        status = sandbox_pid.git_status(root)
+    except sandbox_pid.SandboxError as error:
+        raise _sandbox_failure(error) from error
     if status:
         raise _failure("INVALID_WORKTREE", "linked worktree is dirty")
     return root
 
 
-def _canonical_path(value: Any) -> Path:
-    try:
-        path = Path(value).expanduser()
-        return path.resolve(strict=False)
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise _failure("INVALID_INPUT", "path is invalid") from exc
+def _command() -> list[str]:
+    command = list(ACP_COMMAND)
+    # Tests replace GROK_BIN with the fake peer while production retains the
+    # exact ACP command literal above.
+    if Path(command[0]) != Path(GROK_BIN):
+        command[0] = str(GROK_BIN)
+    return command
 
 
-def grok_argv(mode: str, prompt_path: Any, root: Any) -> list[str]:
-    """Construct the complete, deterministic top-level Grok argv."""
-
-    if not isinstance(mode, str) or mode not in {"review", "task"}:
-        raise _failure("INVALID_INPUT", "mode must be review or task")
-    canonical_root = _canonical_path(root)
-    canonical_prompt = _canonical_path(prompt_path)
-    common = [
-        str(Path(GROK_BIN)),
-        "--cwd",
-        str(canonical_root),
-        "--prompt-file",
-        str(canonical_prompt),
-        "--output-format",
-        "plain",
-    ]
+def _child_environment(mode: str) -> dict[str, str]:
+    environment = dict(os.environ)
+    environment["GROKBUILD_SUBAGENT_CHILD"] = "1"
     if mode == "review":
-        return common + ["--sandbox", "read-only"]
-    return common + ["--sandbox", "workspace", "--always-approve"]
-
-
-class CancellationToken:
-    """Cancellation lifecycle token that can terminate a registered group."""
-
-    def __init__(self) -> None:
-        self._event = threading.Event()
-        self._lock = threading.Lock()
-        self._process_group: int | None = None
-
-    @property
-    def cancelled(self) -> bool:
-        return self._event.is_set()
-
-    def is_cancelled(self) -> bool:
-        return self._event.is_set()
-
-    def register_process_group(self, process_group: int) -> None:
-        with self._lock:
-            self._process_group = int(process_group)
-            should_terminate = self._event.is_set()
-        if should_terminate:
-            _signal_process_group(int(process_group), signal.SIGTERM)
-
-    def register(self, process_or_group: Any) -> None:
-        if isinstance(process_or_group, int):
-            group = process_or_group
-        else:
-            group = getattr(process_or_group, "pid", None)
-            if group is None:
-                raise ValueError("process must expose pid")
-            try:
-                group = os.getpgid(int(group))
-            except OSError:
-                group = int(group)
-        self.register_process_group(int(group))
-
-    register_process = register
-
-    def clear_process_group(self, process_group: int | None = None) -> None:
-        with self._lock:
-            if process_group is None or self._process_group == int(process_group):
-                self._process_group = None
-
-    clear = clear_process_group
-
-    def cancel(self) -> None:
-        self._event.set()
-        with self._lock:
-            group = self._process_group
-        if group is not None:
-            _signal_process_group(group, signal.SIGTERM)
-
-    def disconnect(self) -> None:
-        self.cancel()
-
-
-def _is_cancelled(cancellation: Any) -> bool:
-    if cancellation is None:
-        return False
-    if isinstance(cancellation, bool):
-        return cancellation
-    for name in ("is_cancelled", "is_set"):
-        candidate = getattr(cancellation, name, None)
-        if callable(candidate):
-            try:
-                return bool(candidate())
-            except Exception:
-                return True
-    candidate = getattr(cancellation, "cancelled", None)
-    if callable(candidate):
-        try:
-            return bool(candidate())
-        except Exception:
-            return True
-    if candidate is not None:
-        return bool(candidate)
-    if callable(cancellation):
-        try:
-            return bool(cancellation())
-        except Exception:
-            return True
-    return False
-
-
-def _signal_process_group(process_group: int, signum: int) -> None:
-    try:
-        os.killpg(int(process_group), signum)
-    except OSError as exc:
-        if exc.errno == errno.ESRCH:
-            return
-        try:
-            os.kill(int(process_group), signum)
-        except (OSError, ProcessLookupError):
-            pass
-
-
-def _process_group_alive(process_group: int) -> bool:
-    """Probe group liveness without relying on the leader's Popen state."""
-
-    try:
-        os.killpg(int(process_group), 0)
-    except OSError as exc:
-        if exc.errno == errno.ESRCH:
-            return False
-        # EPERM and other probe failures are conservatively treated as live;
-        # the caller owns this freshly-created process group.
-        return True
-    return True
-
-
-def _terminate_process(
-    process: Any,
-    *,
-    budget_sec: float | None = None,
-    process_group: int | None = None,
-) -> None:
-    """Terminate the fresh process group, reap the leader, and return bounded."""
-
-    budget = CLEANUP_RESERVE_SEC if budget_sec is None else max(0.0, float(budget_sec))
-    started = time.monotonic()
-    if process_group is None:
-        try:
-            group = os.getpgid(int(process.pid))
-        except (OSError, TypeError, ValueError):
-            group = int(getattr(process, "pid", 0) or 0)
+        environment["GROK_SANDBOX"] = "read-only"
     else:
-        group = int(process_group)
-    if group:
-        _signal_process_group(group, signal.SIGTERM if budget > 0 else signal.SIGKILL)
-    if budget <= 0:
-        try:
-            process.wait(timeout=0)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        return
-    grace = min(float(TERMINATION_GRACE_SEC), budget * 0.5)
-    while process.poll() is None and time.monotonic() - started < grace:
-        time.sleep(0.005)
-    if group and _process_group_alive(group):
-        _signal_process_group(group, signal.SIGKILL)
-    remaining = max(0.0, budget - (time.monotonic() - started))
-    try:
-        process.wait(timeout=remaining)
-    except (OSError, subprocess.TimeoutExpired):
-        try:
-            process.kill()
-        except (OSError, AttributeError):
-            pass
-        try:
-            process.wait(timeout=max(0.0, min(remaining, 0.25)))
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        environment.pop("GROK_SANDBOX", None)
+    return environment
 
 
 def _artifact_root() -> Path:
-    home = os.environ.get("HOME")
-    if home:
-        return Path(home).expanduser().resolve(strict=True) / _RUNS_RELATIVE
-    return Path.home().resolve(strict=True) / _RUNS_RELATIVE
+    home_value = os.environ.get("HOME")
+    try:
+        home = Path(home_value).expanduser().resolve(strict=True) if home_value else Path.home().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _failure("ARTIFACT_ERROR", "HOME is invalid") from exc
+    return home / _RUNS_RELATIVE
 
 
-def _ensure_private_directory(path: Path, *, private: bool) -> None:
+def _ensure_private_directory(path: Path) -> None:
     try:
         try:
-            mode = path.lstat().st_mode
+            info = path.lstat()
         except FileNotFoundError:
-            path.mkdir(mode=_ARTIFACT_DIR_MODE)
-            mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-            raise _failure("ARTIFACT_ERROR", "private artifact root must not contain symlinks")
-        if private:
-            path.chmod(_ARTIFACT_DIR_MODE)
+            path.mkdir(mode=_ARTIFACT_DIR_MODE, parents=True)
+            info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise _failure("ARTIFACT_ERROR", "private artifact directory is unsafe")
+        path.chmod(_ARTIFACT_DIR_MODE)
     except BridgeFailure:
         raise
     except OSError as exc:
-        raise _failure("ARTIFACT_ERROR", "private run artifacts could not be created") from exc
+        raise _failure("ARTIFACT_ERROR", "private artifact directory could not be created") from exc
 
 
 def create_run() -> Path:
-    """Create one private run directory below the user artifact root."""
-
+    root = _artifact_root()
+    current = root
+    for _ in _RUNS_RELATIVE.parts:
+        current = current.parent
+    for component in _RUNS_RELATIVE.parts:
+        current = current / component
+        _ensure_private_directory(current)
     try:
-        root = _artifact_root()
-        home = root
-        for _ in _RUNS_RELATIVE.parts:
-            home = home.parent
-        current = home
-        for component in _RUNS_RELATIVE.parts:
-            current = current / component
-            _ensure_private_directory(current, private=component == _RUNS_RELATIVE.parts[-1])
-        root = current
-        physical_root = root.resolve(strict=True)
-        if not physical_root.is_relative_to(home.resolve(strict=True)):
-            raise _failure("ARTIFACT_ERROR", "private artifact root escaped HOME")
-        run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=str(root)))
+        run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=os.fspath(current)))
         run_dir.chmod(_ARTIFACT_DIR_MODE)
-        if not run_dir.resolve(strict=True).is_relative_to(physical_root):
+        if not run_dir.resolve(strict=True).is_relative_to(current.resolve(strict=True)):
             raise _failure("ARTIFACT_ERROR", "private run directory escaped its root")
         return run_dir
     except BridgeFailure:
         raise
     except (OSError, RuntimeError, ValueError) as exc:
-        raise _failure("ARTIFACT_ERROR", "private run artifacts could not be created") from exc
+        raise _failure("ARTIFACT_ERROR", "private run directory could not be created") from exc
 
 
 def _artifact_paths(run_dir: Path) -> dict[str, str]:
     return {
         "run_dir": str(run_dir),
         "prompt": str(run_dir / "prompt.txt"),
-        "stdout": str(run_dir / "stdout.bin"),
-        "stderr": str(run_dir / "stderr.bin"),
+        "transcript": str(run_dir / "transcript.ndjson"),
+        "stderr": str(run_dir / "stderr.txt"),
         "provenance": str(run_dir / "provenance.json"),
         "result": str(run_dir / "result.json"),
     }
@@ -427,525 +277,265 @@ def _write_private(path: Path, data: bytes) -> None:
 
 def _write_json_private(path: Path, value: Mapping[str, Any]) -> None:
     try:
-        encoded = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        data = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise _failure("ARTIFACT_ERROR", "private artifact serialization failed") from exc
-    _write_private(path, encoded)
+    _write_private(path, data)
 
 
-def _probe_version(*, deadline: float | None = None) -> str:
-    binary = Path(GROK_BIN)
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise _failure("GROK_EXEC_ERROR", "fixed Grok executable is unavailable")
-    timeout = float(_VERSION_TIMEOUT_SEC)
-    if deadline is not None:
-        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
-        if timeout <= 0:
-            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during version probe")
-
-    started = time.monotonic()
-    probe_deadline = started + timeout
-    cleanup_deadline = deadline if deadline is not None else probe_deadline + CLEANUP_RESERVE_SEC
+def _capture_probe(root: Path) -> Path:
     try:
-        process = subprocess.Popen(
-            [str(binary), "--version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            start_new_session=True,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe failed") from exc
+        return sandbox_pid.select_probe_file(root)
+    except sandbox_pid.SandboxError as error:
+        raise _sandbox_failure(error) from error
 
-    try:
-        process_group = os.getpgid(process.pid)
-    except OSError:
-        process_group = process.pid
-    stdout_data = bytearray()
-    stderr_data = bytearray()
-    stdout_overflow = threading.Event()
-    stderr_overflow = threading.Event()
-    readers = [
-        threading.Thread(
-            target=_read_stream,
-            args=(process.stdout, MAX_STDOUT_BYTES, stdout_data, stdout_overflow),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_read_stream,
-            args=(process.stderr, MAX_STDERR_BYTES, stderr_data, stderr_overflow),
-            daemon=True,
-        ),
-    ]
-    for reader in readers:
-        reader.start()
 
-    lifecycle_code: str | None = None
-    try:
-        while process.poll() is None:
-            if stdout_overflow.is_set() or stderr_overflow.is_set():
-                lifecycle_code = "GROK_EXEC_ERROR"
-                break
-            now = time.monotonic()
-            if now >= probe_deadline:
-                lifecycle_code = "GROK_TIMEOUT"
-                break
-            time.sleep(0.005)
-        if lifecycle_code is not None and process.poll() is None:
-            remaining = max(0.0, cleanup_deadline - time.monotonic())
-            _terminate_process(process, budget_sec=remaining, process_group=process_group)
-        else:
-            try:
-                process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
-            except (OSError, subprocess.TimeoutExpired):
-                lifecycle_code = lifecycle_code or "GROK_EXEC_ERROR"
-                _terminate_process(
-                    process,
-                    budget_sec=max(0.0, cleanup_deadline - time.monotonic()),
-                    process_group=process_group,
-                )
-    finally:
-        for reader in readers:
-            reader.join(timeout=max(0.0, min(cleanup_deadline, time.monotonic() + TERMINATION_GRACE_SEC) - time.monotonic()))
-        for stream in (getattr(process, "stdout", None), getattr(process, "stderr", None)):
-            try:
-                if stream is not None:
-                    stream.close()
-            except (OSError, ValueError):
-                pass
-        for reader in readers:
-            if reader.is_alive():
-                lifecycle_code = lifecycle_code or "GROK_EXEC_ERROR"
-
-    if lifecycle_code == "GROK_TIMEOUT":
-        if deadline is not None and time.monotonic() >= deadline:
-            raise _failure("GROK_TIMEOUT", "MCP tool budget expired during version probe")
-        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe timed out")
-    if lifecycle_code is not None or stdout_overflow.is_set() or stderr_overflow.is_set():
-        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe output exceeded its bound")
-    if process.returncode != 0:
-        raise _failure("GROK_EXEC_ERROR", "fixed Grok version probe failed")
-    raw = bytes(stdout_data)
-    if isinstance(raw, str):
-        version = raw.strip()
-    else:
+def _changed_files(raw: bytes) -> tuple[ChangedFile, ...]:
+    records = raw.split(b"\x00")
+    result: list[ChangedFile] = []
+    index = 0
+    while index < len(records):
+        record = records[index]
+        index += 1
+        if not record:
+            continue
+        if len(record) < 3 or record[2:3] != b" ":
+            raise _failure("ACP_SANDBOX_ERROR", "Git status record is malformed")
+        code = record[:2]
+        path_bytes = record[3:]
         try:
-            version = raw.decode("utf-8").strip()
-        except UnicodeDecodeError as exc:
-            raise _failure("GROK_EXEC_ERROR", "Grok version response is not valid UTF-8") from exc
-    if not version:
-        raise _failure("GROK_EXEC_ERROR", "Grok version response is empty")
-    return version[:4096]
+            path = os.fsdecode(path_bytes)
+        except (UnicodeError, ValueError) as exc:
+            raise _failure("ACP_SANDBOX_ERROR", "Git status path is invalid") from exc
+        if code == b"??":
+            kind = "untracked"
+        elif b"R" in code:
+            if index >= len(records) or not records[index]:
+                raise _failure("ACP_SANDBOX_ERROR", "Git rename record is incomplete")
+            try:
+                path = os.fsdecode(records[index])
+            except (UnicodeError, ValueError) as exc:
+                raise _failure("ACP_SANDBOX_ERROR", "Git rename path is invalid") from exc
+            index += 1
+            kind = "renamed"
+        elif b"A" in code:
+            kind = "added"
+        elif b"D" in code:
+            kind = "deleted"
+        else:
+            kind = "modified"
+        result.append(ChangedFile(path, kind))
+        if len(result) > 1_024:
+            raise _failure("OUTPUT_OVERFLOW", "changed file projection exceeds its bound")
+    return tuple(result)
 
 
-def _read_stream(stream: Any, maximum: int, target: bytearray, overflow: threading.Event) -> None:
+def _status_bytes(root: Path) -> bytes:
     try:
-        while True:
-            chunk = stream.read(_STREAM_CHUNK_BYTES)
-            if not chunk:
-                break
-            remaining = maximum + 1 - len(target)
-            if remaining > 0:
-                target.extend(bytes(chunk)[:remaining])
-            if len(target) > maximum:
-                overflow.set()
-                break
-    except (OSError, ValueError):
-        return
+        return sandbox_pid.git_status(root)
+    except sandbox_pid.SandboxError as error:
+        raise _sandbox_failure(error) from error
 
 
-def _run_child(
-    argv: list[str],
+def _new_probe() -> sandbox_pid.SandboxProbe:
+    return sandbox_pid.SandboxProbe(sandbox_check=_platform_sandbox_check)
+
+
+def _platform_sandbox_check(pid: int, operation: str, path: str) -> int:
+    """Call macOS sandbox_check(pid, operation, flags, path)."""
+
+    try:
+        library = ctypes.CDLL("/usr/lib/libsandbox.1.dylib")
+    except OSError:
+        library = ctypes.CDLL(None)
+    function = getattr(library, "sandbox_check", None)
+    if function is None:
+        raise OSError("sandbox_check is unavailable")
+    function.restype = ctypes.c_int
+    return int(function(int(pid), os.fsencode(operation), 0, os.fsencode(path)))
+
+
+def _spawn(
+    command: list[str],
     root: Path,
-    cancellation: Any,
-    *,
-    child_deadline: float | None = None,
-    host_deadline: float | None = None,
-) -> tuple[bytes, bytes, int | None, str | None]:
+    mode: str,
+) -> subprocess.Popen[bytes]:
     try:
-        process = subprocess.Popen(
-            argv,
+        return subprocess.Popen(
+            command,
             shell=False,
-            stdin=subprocess.DEVNULL,
+            cwd=os.fspath(root),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            cwd=str(root),
             start_new_session=True,
+            env=_child_environment(mode),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise _failure("GROK_EXEC_ERROR", "Grok child could not be launched") from exc
-
-    try:
-        process_group = os.getpgid(process.pid)
-    except OSError:
-        process_group = process.pid
-
-    if isinstance(cancellation, CancellationToken):
-        cancellation.register_process_group(process_group)
-    else:
-        register = getattr(cancellation, "register_process_group", None)
-        if callable(register):
-            register(process_group)
-
-    stdout_data = bytearray()
-    stderr_data = bytearray()
-    stdout_overflow = threading.Event()
-    stderr_overflow = threading.Event()
-    readers = [
-        threading.Thread(
-            target=_read_stream,
-            args=(process.stdout, MAX_STDOUT_BYTES, stdout_data, stdout_overflow),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_read_stream,
-            args=(process.stderr, MAX_STDERR_BYTES, stderr_data, stderr_overflow),
-            daemon=True,
-        ),
-    ]
-    for reader in readers:
-        reader.start()
-
-    started = time.monotonic()
-    if child_deadline is None:
-        child_deadline = started + float(DEFAULT_WALL_TIMEOUT_SEC)
-    if host_deadline is None:
-        host_deadline = child_deadline + float(CLEANUP_RESERVE_SEC)
-    cleanup_deadline = host_deadline
-    lifecycle_code: str | None = None
-    termination_started = False
-
-    def terminate_once() -> None:
-        nonlocal termination_started
-        if termination_started:
-            return
-        termination_started = True
-        remaining = max(0.0, cleanup_deadline - time.monotonic())
-        _terminate_process(process, budget_sec=remaining, process_group=process_group)
-
-    try:
-        while process.poll() is None:
-            if _is_cancelled(cancellation):
-                lifecycle_code = "GROK_CANCELLED"
-                break
-            if stdout_overflow.is_set() or stderr_overflow.is_set():
-                lifecycle_code = "GROK_REPORT_ERROR"
-                break
-            now = time.monotonic()
-            if now >= child_deadline or now >= cleanup_deadline:
-                lifecycle_code = "GROK_TIMEOUT"
-                break
-            time.sleep(0.005)
-        if lifecycle_code is None:
-            if _is_cancelled(cancellation):
-                lifecycle_code = "GROK_CANCELLED"
-            elif stdout_overflow.is_set() or stderr_overflow.is_set():
-                lifecycle_code = "GROK_REPORT_ERROR"
-        if lifecycle_code is not None:
-            terminate_once()
-        try:
-            remaining = max(0.0, cleanup_deadline - time.monotonic())
-            process.wait(timeout=remaining)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                process.kill()
-            except (OSError, AttributeError):
-                pass
-            try:
-                process.wait(timeout=0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-    finally:
-        if isinstance(cancellation, CancellationToken):
-            cancellation.clear_process_group()
-        else:
-            clear = getattr(cancellation, "clear_process_group", None)
-            if callable(clear):
-                try:
-                    clear()
-                except Exception:
-                    pass
-        for reader in readers:
-            reader.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
-        for stream in (getattr(process, "stdout", None), getattr(process, "stderr", None)):
-            try:
-                if stream is not None:
-                    stream.close()
-            except (OSError, ValueError):
-                pass
-        for reader in readers:
-            if reader.is_alive():
-                reader.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
-
-    # Reader threads can observe a final oversized chunk after the process has
-    # exited and after the main polling loop's last overflow check.  Classify
-    # only after the bounded join/drain so an oversized stream cannot succeed.
-    if lifecycle_code is None:
-        if _is_cancelled(cancellation):
-            lifecycle_code = "GROK_CANCELLED"
-        elif stdout_overflow.is_set() or stderr_overflow.is_set():
-            lifecycle_code = "GROK_REPORT_ERROR"
-
-    return bytes(stdout_data[:MAX_STDOUT_BYTES]), bytes(stderr_data[:MAX_STDERR_BYTES]), process.poll(), lifecycle_code
+        raise _failure("GROK_EXEC_ERROR", "ACP child could not be launched") from exc
 
 
-def _normalise_input(tool_input: Any) -> Any:
-    if hasattr(tool_input, "to_dict") and callable(tool_input.to_dict):
-        return tool_input.to_dict()
-    return tool_input
+def _map_acp_error(error: acp.ACPError) -> BridgeFailure:
+    return _failure(error.code, "ACP child exchange failed")
 
 
-def _result_with_artifacts(
-    outcome: str,
-    code: str | None,
-    report: Report | None,
-    artifacts: dict[str, str] | None,
-) -> dict[str, Any]:
-    return result_payload(outcome, code, report, artifacts)
-
-
-def _finalize_run(
-    stdout: bytes,
-    stderr: bytes,
-    returncode: int | None,
-    lifecycle_code: str | None,
+def _write_run_artifacts(
     artifacts: dict[str, str],
-    provenance: Mapping[str, Any],
-    abort: threading.Event,
-) -> dict[str, Any] | None:
-    """Write private child artifacts and serialize one typed result."""
-
-    provenance_path = Path(artifacts["provenance"])
-    if not provenance_path.exists():
-        _write_json_private(provenance_path, provenance)
-    if abort.is_set():
-        return None
-    _write_private(Path(artifacts["stdout"]), stdout[:MAX_STDOUT_BYTES])
-    if abort.is_set():
-        return None
-    _write_private(Path(artifacts["stderr"]), stderr[:MAX_STDERR_BYTES])
-    if abort.is_set():
-        return None
-
-    code = lifecycle_code
-    report: Report | None = None
-    if code is None:
-        if GROK_FAIL_OPEN_WARNING.encode("utf-8") in stderr:
-            code = "GROK_SANDBOX_ERROR"
-        elif returncode not in (0, None):
-            code = "GROK_EXIT_ERROR"
-        else:
-            try:
-                report = parse_report(stdout)
-            except BridgeFailure as failure:
-                code = failure.code
-
-    result = (
-        _result_with_artifacts("error", code, None, artifacts)
-        if code is not None
-        else _result_with_artifacts("ok", None, report, artifacts)
-    )
-    if abort.is_set():
-        return None
-    _write_json_private(Path(artifacts["result"]), result)
-    return result
-
-
-def _bounded_finalize(
-    stdout: bytes,
-    stderr: bytes,
-    returncode: int | None,
-    lifecycle_code: str | None,
-    artifacts: dict[str, str],
-    provenance: Mapping[str, Any],
     *,
-    deadline: float,
-    fallback_code: str | None,
-) -> dict[str, Any]:
-    """Bound final artifact/result work by the active host deadline."""
-
-    # Leave a small scheduling margin so the caller returns before the host
-    # deadline, rather than at it.
-    remaining = deadline - time.monotonic() - 0.02
-    if remaining <= 0:
-        raise _failure(fallback_code or "ARTIFACT_ERROR", "artifact finalization exceeded the MCP deadline")
-    holder: dict[str, Any] = {}
-    abort = threading.Event()
-
-    def finalize() -> None:
-        try:
-            holder["result"] = _finalize_run(
-                stdout,
-                stderr,
-                returncode,
-                lifecycle_code,
-                artifacts,
-                provenance,
-                abort,
-            )
-        except BaseException as exc:  # propagate typed failures to the caller
-            holder["error"] = exc
-
-    thread = threading.Thread(target=finalize, name="grokbuild-finalize", daemon=True)
-    thread.start()
-    thread.join(timeout=remaining)
-    if thread.is_alive():
-        abort.set()
-        raise _failure(fallback_code or "ARTIFACT_ERROR", "artifact finalization exceeded the MCP deadline")
-    error = holder.get("error")
-    if isinstance(error, BridgeFailure):
-        raise error
-    if error is not None:
-        raise _failure("ARTIFACT_ERROR", "artifact finalization failed")
-    result = holder.get("result")
-    if not isinstance(result, dict):
-        raise _failure(fallback_code or "ARTIFACT_ERROR", "artifact finalization did not produce a result")
-    return result
+    prompt: bytes,
+    transport: Any | None,
+    provenance: Mapping[str, Any],
+    result: Mapping[str, Any] | None,
+) -> None:
+    _write_private(Path(artifacts["prompt"]), prompt)
+    transcript = bytes(getattr(transport, "transcript", b"")) if transport is not None else b""
+    stderr = bytes(getattr(transport, "stderr", b"")) if transport is not None else b""
+    _write_private(Path(artifacts["transcript"]), transcript)
+    _write_private(Path(artifacts["stderr"]), stderr)
+    _write_json_private(Path(artifacts["provenance"]), provenance)
+    if result is not None:
+        _write_json_private(Path(artifacts["result"]), result)
 
 
-def _build_prompt_bytes(mode: str, user_prompt: str) -> bytes:
-    """Build the final prompt and bound it to input bytes plus fixed wrapper bytes."""
-
-    prompt_bytes = build_prompt(mode, user_prompt).encode("utf-8")
-    user_prompt_bytes = user_prompt.encode("utf-8")
-    wrapper_bytes = len(prompt_bytes) - len(user_prompt_bytes)
-    generated_prompt_limit = MAX_PROMPT_BYTES + wrapper_bytes
-    if len(prompt_bytes) > generated_prompt_limit:
-        raise _failure("INVALID_INPUT", "generated prompt exceeds its byte bound")
-    return prompt_bytes
-
-
-def _require_budget(deadline: float, message: str) -> None:
-    if time.monotonic() >= deadline:
-        raise _failure("GROK_TIMEOUT", message)
+def _completion(turn: ACPTurn, changed: tuple[ChangedFile, ...]) -> ACPCompletion:
+    events = tuple(EventSummary(event.kind, event.status) for event in turn.event_summaries)
+    return ACPCompletion(turn.stop_reason, turn.final_message, events, changed)
 
 
 def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, object]:
-    """Validate, launch, bound, reap, and serialize one Grok child run."""
+    """Run exactly one ACP child and return one typed public result."""
 
     started = time.monotonic()
     host_deadline = started + float(MCP_TOOL_TIMEOUT_SEC)
-    child_deadline = min(
-        started + float(DEFAULT_WALL_TIMEOUT_SEC),
-        host_deadline - float(CLEANUP_RESERVE_SEC),
-    )
+    child_deadline = min(started + float(DEFAULT_WALL_TIMEOUT_SEC), host_deadline - float(CLEANUP_RESERVE_SEC))
     run_dir: Path | None = None
     artifacts: dict[str, str] | None = None
-    version: str | None = None
+    transport: Any | None = None
     root: Path | None = None
-    prompt_path: Path | None = None
-    argv: list[str] | None = None
-    stdout = b""
-    stderr = b""
-    finalization_started = False
+    prompt_bytes = b""
+    provenance: dict[str, Any] = {"mode": mode}
+
     try:
         if not isinstance(mode, str) or mode not in {"review", "task"}:
             raise _failure("INVALID_INPUT", "mode must be review or task")
-        parsed = parse_tool_input(_normalise_input(tool_input))
+        parsed = parse_tool_input(tool_input.to_dict() if hasattr(tool_input, "to_dict") else tool_input)
         if mode == "review":
             root = validate_review_root(parsed.root)
+            probe_file = _capture_probe(root)
+            before_status = _status_bytes(root)
         else:
-            root = validate_linked_worktree(parsed.root, deadline=host_deadline)
-        _require_budget(host_deadline, "MCP tool budget expired during root validation")
-        if _is_cancelled(cancellation):
+            root = validate_linked_worktree(parsed.root, deadline=child_deadline)
+            probe_file = None
+            before_status = None
+        if cancellation is not None and bool(getattr(cancellation, "is_cancelled", lambda: False)()):
             raise _failure("GROK_CANCELLED", "run cancelled before launch")
-
-        prompt_bytes = _build_prompt_bytes(mode, parsed.prompt)
+        prompt_bytes = build_prompt(mode, parsed.prompt).encode("utf-8")
+        if len(prompt_bytes) > MAX_PROMPT_BYTES:
+            raise _failure("INVALID_INPUT", "generated prompt exceeds its byte bound")
         run_dir = create_run()
         artifacts = _artifact_paths(run_dir)
-        prompt_path = Path(artifacts["prompt"])
-        _write_private(prompt_path, prompt_bytes)
-
-        _require_budget(host_deadline, "MCP tool budget expired before version probe")
-        version = _probe_version(deadline=host_deadline)
-        _require_budget(host_deadline, "MCP tool budget expired during version probe")
+        _write_private(Path(artifacts["prompt"]), prompt_bytes)
         if mode == "task":
-            # Coordinator selected the worktree; repeat the read-only check at
-            # the last possible point before the child launch.
             root = validate_linked_worktree(parsed.root, deadline=child_deadline)
-        _require_budget(child_deadline, "MCP tool budget expired before Grok launch")
-        argv = grok_argv(mode, prompt_path, root)
-        _write_json_private(
-            Path(artifacts["provenance"]),
-            {
-                "root": str(root),
-                "prompt_path": str(prompt_path),
-                "argv": argv,
-                "version": version,
-            },
-        )
-        _require_budget(child_deadline, "MCP tool budget expired before Grok launch")
-        stdout, stderr, returncode, lifecycle_code = _run_child(
-            argv,
-            root,
-            cancellation,
-            child_deadline=child_deadline,
-            host_deadline=host_deadline,
-        )
-        finalization_started = True
-        provenance = {
-            "root": str(root) if root is not None else None,
-            "prompt_path": str(prompt_path) if prompt_path is not None else None,
-            "argv": argv,
-            "version": version,
-        }
-        return _bounded_finalize(
-            stdout,
-            stderr,
-            returncode,
-            lifecycle_code,
-            artifacts,
-            provenance,
-            deadline=host_deadline,
-            fallback_code=lifecycle_code,
-        )
-    except BridgeFailure as failure:
-        safe_artifacts = (
-            None if failure.code in _PRE_RUN_FAILURE_CODES else artifacts
-        )
-        if artifacts is not None and not finalization_started:
-            finalization_started = True
-            provenance = {
-                "root": str(root) if root is not None else None,
-                "prompt_path": str(prompt_path) if prompt_path is not None else None,
-                "argv": argv,
-                "version": version,
-            }
-            try:
-                return _bounded_finalize(
-                    stdout,
-                    stderr,
-                    None,
-                    failure.code,
-                    artifacts,
-                    provenance,
-                    deadline=host_deadline,
-                    fallback_code=failure.code,
-                )
-            except BridgeFailure as finalization_failure:
-                failure = finalization_failure
+        if time.monotonic() >= child_deadline:
+            raise _failure("GROK_TIMEOUT", "child deadline expired before spawn")
+        command = _command()
+        provenance.update({"root": str(root), "command": command, "child_deadline": child_deadline, "host_deadline": host_deadline})
+        process = _spawn(command, root, mode)
         try:
-            result = _result_with_artifacts("error", failure.code, None, safe_artifacts)
-        except BridgeFailure:
-            result = _result_with_artifacts("error", "ARTIFACT_ERROR", None, None)
-        return result
+            process_group = os.getpgid(process.pid)
+        except OSError:
+            process_group = process.pid
+        lifecycle = None
+        if mode == "review":
+            lifecycle = sandbox_pid.SandboxLifecycle(
+                _new_probe(), pid=process.pid, root=root, existing_file=probe_file
+            )
+        transport = acp.SubprocessTransport(process)
+        client = acp.ACPClient(
+            transport=transport,
+            process=process,
+            root=str(root),
+            deadline=child_deadline,
+            host_deadline=host_deadline,
+            cancellation=cancellation,
+            stderr_path=Path(artifacts["stderr"]),
+            sandbox_lifecycle=lifecycle,
+        )
+        try:
+            turn = client.run(build_prompt(mode, parsed.prompt))
+        except acp.ACPError as error:
+            if mode == "review":
+                try:
+                    sandbox_pid.reject_fail_open_warning(transport.stderr)
+                except sandbox_pid.SandboxError as warning:
+                    raise _sandbox_failure(warning) from warning
+            raise _map_acp_error(error) from error
+        if mode == "review":
+            try:
+                sandbox_pid.reject_fail_open_warning(transport.stderr)
+            except sandbox_pid.SandboxError as warning:
+                raise _sandbox_failure(warning) from warning
+        if mode == "review":
+            after_status = _status_bytes(root)
+            if after_status != before_status:
+                raise _failure("ACP_SANDBOX_ERROR", "review worktree status changed")
+            changed = ()
+        else:
+            changed = _changed_files(_status_bytes(root))
+        completion = _completion(turn, changed)
+        public = result_payload("ok", None, completion, artifacts)
+        _write_run_artifacts(artifacts, prompt=prompt_bytes, transport=transport, provenance=provenance, result=public)
+        return public
+    except BridgeFailure as failure:
+        public = result_payload("error", failure.code, None, artifacts)
+        if artifacts is not None:
+            try:
+                _write_run_artifacts(
+                    artifacts,
+                    prompt=prompt_bytes,
+                    transport=transport,
+                    provenance=provenance,
+                    result=public,
+                )
+            except BridgeFailure:
+                return result_payload("error", "ARTIFACT_ERROR", None, None)
+        return public
+    except sandbox_pid.SandboxError as error:
+        mapped = _sandbox_failure(error)
+        public = result_payload("error", mapped.code, None, artifacts)
+        return public
     except Exception:
-        return _result_with_artifacts("error", "ARTIFACT_ERROR", None, artifacts)
+        return result_payload("error", "ARTIFACT_ERROR", None, artifacts)
+    finally:
+        # ACPClient owns all child/process-group cleanup. This fallback only
+        # handles launch failures before the client exists.
+        process_value = locals().get("process")
+        if process_value is not None and transport is None:
+            try:
+                os.killpg(os.getpgid(process_value.pid), signal.SIGKILL)
+            except (OSError, AttributeError):
+                pass
+            try:
+                process_value.wait(timeout=max(0.0, host_deadline - time.monotonic()))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
 __all__ = [
-    "CLEANUP_RESERVE_SEC",
+    "ACP_COMMAND",
+    "ACPCompletion",
     "CancellationToken",
+    "CLEANUP_RESERVE_SEC",
     "DEFAULT_WALL_TIMEOUT_SEC",
     "GROK_BIN",
     "GROK_FAIL_OPEN_WARNING",
     "MCP_TOOL_TIMEOUT_SEC",
     "TERMINATION_GRACE_SEC",
-    "BridgeFailure",
+    "build_prompt",
     "create_run",
     "execute",
-    "grok_argv",
+    "result_payload",
     "validate_linked_worktree",
     "validate_review_root",
 ]
