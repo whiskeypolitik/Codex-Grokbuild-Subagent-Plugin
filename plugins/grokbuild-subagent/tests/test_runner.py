@@ -385,9 +385,13 @@ class RunnerRootTests(unittest.TestCase):
             thread = threading.Thread(target=call)
             thread.start()
             deadline = time.monotonic() + 2.0
-            while not argv_file.exists() and time.monotonic() < deadline:
+            while (
+                (not argv_file.exists() or not descendant_pid_file.exists())
+                and time.monotonic() < deadline
+            ):
                 time.sleep(0.01)
             self.assertTrue(argv_file.exists(), "fake child did not launch")
+            self.assertTrue(descendant_pid_file.exists(), "fake descendant did not launch")
             token.cancel()
             thread.join(2.0)
         self.assertFalse(thread.is_alive(), "cancellation did not finish before cleanup reserve")
