@@ -50,6 +50,8 @@ their raw path bytes and choose the first path that resolves inside the root
 to an existing regular file (not a directory or symlink). If there is no such
 probe file, fail `INVALID_ROOT`.
 
+The Git output bounds are `MAX_GIT_INVENTORY_BYTES = 4_194_304` for `git ls-files -z --cached` and `MAX_GIT_STATUS_BYTES = 4_194_304` for `git status --porcelain=v1 -z --untracked-files=all`. Each Git helper drains stdout and stderr incrementally with a cap+1 sentinel; it never performs an unbounded read or buffers an arbitrary repository result. If either stream exceeds its bound, the helper terminates and reaps the Git child, discards partial bytes, and returns the single typed `OUTPUT_OVERFLOW` failure. Exactly-bound output succeeds, one byte over fails, and no partial public result is emitted.
+
 Review checks stderr for the exact fail-open warning
 `Sandbox could not be applied, continuing without sandbox` and fails with
 `ACP_SANDBOX_ERROR` if it appears. It captures the exact bounded bytes from
@@ -92,7 +94,10 @@ Transport requirements:
 
 - NDJSON frames are read in bounded chunks; no unbounded readline or queue.
   MAX_FRAME_BYTES is 262144, MAX_TRANSCRIPT_BYTES is 1048576, and
-  MAX_STDERR_BYTES is 262144.
+  MAX_STDERR_BYTES is 262144. Every ACP stdout/stderr stream uses incremental
+  cap+1 detection. A frame, transcript, stderr, or semantic-projection bound
+  overflow maps to `OUTPUT_OVERFLOW`; malformed known data remains
+  `ACP_PROTOCOL_ERROR`.
 - Every request, response, and notification frame carries
   `"jsonrpc":"2.0"`. Outgoing request IDs are the integers 1, 2, and 3 for
   initialize, session/new, and session/prompt. Incoming `RequestId` values
@@ -147,8 +152,9 @@ Transport requirements:
   titles, locations, rawInput, rawOutput, arguments, and all other update data
   are discarded from the public projection.
 - Unknown extension notifications are ignored after bounded private
-  recording; malformed known frames, oversized frames, and invalid
-  session/update discriminators are typed `ACP_PROTOCOL_ERROR` failures.
+  recording; malformed known frames and invalid session/update discriminators
+  are typed `ACP_PROTOCOL_ERROR` failures. Oversized frames and any bounded
+  transcript, stderr, or semantic-projection result map to `OUTPUT_OVERFLOW`.
 - The client emits at most one terminal result and at most one
   session/cancel notification. Cancellation, disconnect, timeout, EOF, and
   dispatcher errors wake all waiters and enter the one cleanup path.
@@ -214,7 +220,7 @@ GROK_EXIT_ERROR
 ACP_PROTOCOL_ERROR
 ACP_POLICY_ERROR
 ACP_SANDBOX_ERROR
-ACP_OVERFLOW
+OUTPUT_OVERFLOW
 ~~~
 
 Run artifacts stay under

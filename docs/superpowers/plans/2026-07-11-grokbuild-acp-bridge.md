@@ -35,6 +35,7 @@ Use the official ACP v1 schema commit
   `ACP_SANDBOX_ERROR`. Task starts only from a canonical clean linked
   worktree. No host, executable, image, profile-guide, or release fingerprint
   table is maintained.
+- The Git helper bounds are `MAX_GIT_INVENTORY_BYTES = 4_194_304` for `git ls-files -z --cached` and `MAX_GIT_STATUS_BYTES = 4_194_304` for `git status --porcelain=v1 -z --untracked-files=all`. Read every helper stdout/stderr stream incrementally with cap+1 detection; never buffer unbounded output. On overflow, terminate and reap the Git child, discard partial bytes, and emit only `OUTPUT_OVERFLOW` with no partial public result. Exactly-bound output succeeds; one byte over fails.
 - Child work stops at start+240 seconds. The host deadline is start+300
   seconds. Cleanup clips each five-second protocol and TERM grace to the
   remaining host time, then KILLs if necessary and reaps.
@@ -65,10 +66,13 @@ Use the official ACP v1 schema commit
   `session/request_permission` gets one legal cancelled result with the exact
   request ID, one session/cancel, bounded post-cancel updates, then public
   `ACP_POLICY_ERROR`.
+- Any ACP frame, transcript, stderr, or semantic-projection bound overflow is
+  the same `OUTPUT_OVERFLOW` code used by the Git helpers; malformed known
+  frames and invalid update discriminators remain `ACP_PROTOCOL_ERROR`.
 - Failure codes are INVALID_INPUT, INVALID_ROOT, INVALID_WORKTREE,
   ARTIFACT_ERROR, GROK_EXEC_ERROR, GROK_TIMEOUT, GROK_CANCELLED,
   GROK_EXIT_ERROR, ACP_PROTOCOL_ERROR, ACP_POLICY_ERROR,
-  ACP_SANDBOX_ERROR, and ACP_OVERFLOW.
+  ACP_SANDBOX_ERROR, and OUTPUT_OVERFLOW.
 - No remote, push, PR, publication, or changes to the old TPS tree are
   allowed.
 
@@ -188,6 +192,9 @@ and tracked probe-file write denied. They also cover canonical Git root,
 deterministic tracked-file selection, non-Git/empty/no-file invalid roots,
 bounded status bytes, fail-open warning handling, missing/invalid SPI, invalid
 returns, and child exit. They do not pin host identity or release data.
+For both inventory and status, inject output exactly at the named cap and at
+cap+1; assert exact-bound success, one-byte-over `OUTPUT_OVERFLOW`, Git-child
+termination/reap, discarded partial bytes, and no partial public result.
 
 3. Make the fake peer exercise initialize, session/new, session/prompt,
    session/update, session/cancel, permission, malformed/oversized input,
@@ -272,6 +279,8 @@ runner.py must:
    after cleanup as a secondary mutation check (sandbox remains primary), and
    return an empty changed_files list only when they match. Write provenance
    and result privately, then serialize only the safe result.
+   A helper overflow terminates/reaps its Git child, discards partial bytes,
+   returns only `OUTPUT_OVERFLOW`, and prevents any partial public result.
 
 server.py keeps exactly two MCP tools and the inherited marker guard. It
 returns typed failures and never returns raw child frames, prompts, tool
@@ -297,7 +306,10 @@ input/output, stderr, or secrets.
 - The contract, runner, server, and documentation tests assert the review
   root schema (canonical Git top level, deterministic tracked probe,
   non-Git/empty/no-file rejection), exact before/after status-byte comparison,
-  empty review `changed_files`, and the ACP projection fixtures.
+  empty review `changed_files`, and the ACP projection fixtures. Gate 2
+  root/status tests repeat the exact-cap and cap+1 inventory/status cases and
+  require `OUTPUT_OVERFLOW`, a reaped Git child, discarded partial bytes, and
+  no partial public result.
 - Keep .mcp.json's exact command, cwd, tools, approval modes, startup timeout
   30, and tool timeout 300. Update only the plugin version/cachebuster needed
   for reinstall.
