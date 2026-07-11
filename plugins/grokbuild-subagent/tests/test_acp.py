@@ -266,6 +266,137 @@ class ACPClientTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
             self.assert_process_stopped(process)
 
+    def test_pinned_schema_matrix_accepts_all_known_update_shapes(self) -> None:
+        class MatrixTransport(self.acp.ACPTransport):
+            def __init__(self, update: dict[str, object]) -> None:
+                self.responses: list[dict[str, object]] = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"sessionId": "session-1", "update": update},
+                    },
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                return None
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+        text = {
+            "type": "text",
+            "text": "text",
+            "annotations": {"audience": ["user"], "priority": 0.5},
+            "_meta": {},
+        }
+        updates = [
+            {"sessionUpdate": "user_message_chunk", "content": text, "messageId": "m", "_meta": None},
+            {"sessionUpdate": "agent_message_chunk", "content": text},
+            {"sessionUpdate": "agent_thought_chunk", "content": {"type": "audio", "data": "AA==", "mimeType": "audio/wav"}},
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t",
+                "title": "read",
+                "kind": "read",
+                "status": "pending",
+                "content": [
+                    {"type": "content", "content": {"type": "resource_link", "name": "x", "uri": "file:///x"}, "_meta": None},
+                    {"type": "diff", "path": "/x", "oldText": None, "newText": "new", "_meta": {}},
+                    {"type": "terminal", "terminalId": "term", "_meta": {}},
+                ],
+                "locations": [{"path": "/x", "line": 0, "_meta": None}],
+                "_meta": {},
+            },
+            {"sessionUpdate": "tool_call", "toolCallId": "t-null", "title": "pending", "status": None},
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "t",
+                "kind": None,
+                "status": None,
+                "title": None,
+                "content": None,
+                "locations": None,
+                "_meta": None,
+            },
+            {"sessionUpdate": "plan", "entries": [{"content": "step", "priority": "high", "status": "pending", "_meta": {}}], "_meta": None},
+            {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "cmd", "description": "desc", "input": {"hint": "value", "_meta": {}}, "_meta": None}],
+                "_meta": {},
+            },
+            {"sessionUpdate": "current_mode_update", "currentModeId": "mode", "_meta": None},
+            {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {"id": "model", "name": "Model", "type": "select", "currentValue": "one", "options": [{"value": "one", "name": "One", "description": None, "_meta": {}}], "category": "model", "_meta": {}},
+                    {"id": "flag", "name": "Flag", "type": "boolean", "currentValue": True, "description": None, "category": "_custom", "_meta": None},
+                ],
+                "_meta": None,
+            },
+            {"sessionUpdate": "config_option_update", "configOptions": [{"id": "mode", "name": "Mode", "type": "select", "currentValue": "one", "options": [{"group": "g", "name": "Group", "options": [{"value": "one", "name": "One"}], "_meta": None}]}]},
+            {"sessionUpdate": "session_info_update", "title": None, "updatedAt": "2026-07-11T00:00:00Z", "_meta": {}},
+            {"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": {"amount": 0.5, "currency": "USD", "_meta": None}, "_meta": {}},
+        ]
+        for update in updates:
+            transport = MatrixTransport(update)
+            result = self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+            self.assertEqual(result.stop_reason, "end_turn")
+            if update.get("sessionUpdate") == "tool_call" and update.get("status") is None:
+                self.assertEqual([(event.kind, event.status) for event in result.event_summaries], [("tool_call", "unknown")])
+
+    def test_pinned_schema_matrix_rejects_known_malformed_shapes(self) -> None:
+        class MatrixTransport(self.acp.ACPTransport):
+            def __init__(self, update: dict[str, object]) -> None:
+                self.responses: list[dict[str, object]] = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"sessionId": "session-1", "update": update},
+                    },
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                return None
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+        malformed = [
+            {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "x", "_meta": 7}},
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "image", "data": "AA==", "mimeType": "image/png", "uri": 7}},
+            {"sessionUpdate": "agent_thought_chunk", "content": {"type": "audio", "data": 7, "mimeType": "audio/wav"}},
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "resource_link", "name": "x", "uri": "x", "size": True}},
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "resource", "resource": {"uri": "x", "text": "x", "blob": "AA=="}}},
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "resource", "resource": {"uri": "x", "text": "x", "_meta": 7}}},
+            {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "x", "content": None},
+            {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "x", "kind": "invalid"},
+            {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "x", "content": [{"type": "content", "content": {"type": "text", "text": "x"}, "_meta": 7}]},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "t", "content": [None]},
+            {"sessionUpdate": "plan", "entries": [{"content": "x", "priority": "urgent", "status": "pending"}]},
+            {"sessionUpdate": "plan", "entries": [{"content": "x", "priority": "high", "status": "pending", "_meta": 7}]},
+            {"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "c", "description": "d", "input": {}}]},
+            {"sessionUpdate": "available_commands_update", "availableCommands": [], "_meta": 7},
+            {"sessionUpdate": "current_mode_update", "currentModeId": "mode", "_meta": 7},
+            {"sessionUpdate": "config_option_update", "configOptions": [{"id": "x", "name": "X", "type": "select", "currentValue": "v", "options": [{}]}]},
+            {"sessionUpdate": "config_option_update", "configOptions": [{"id": "x", "name": "X", "type": "boolean", "currentValue": 1}]},
+            {"sessionUpdate": "config_option_update", "configOptions": [], "_meta": 7},
+            {"sessionUpdate": "session_info_update", "title": 7},
+            {"sessionUpdate": "session_info_update", "_meta": 7},
+            {"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": {"amount": 1, "currency": "USD", "_meta": 7}},
+        ]
+        for update in malformed:
+            with self.subTest(update=update):
+                transport = MatrixTransport(update)
+                with self.assertRaises(self.acp.ACPError) as raised:
+                    self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+                self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+
     def test_unknown_stop_reason_is_protocol_error(self) -> None:
         process, transport = self.spawn("invalid_stop_reason")
         with self.assertRaises(self.acp.ACPError) as raised:
