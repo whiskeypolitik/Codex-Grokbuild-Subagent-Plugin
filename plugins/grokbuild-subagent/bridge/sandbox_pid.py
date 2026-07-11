@@ -175,21 +175,18 @@ def validate_git_root(root: Path | str) -> Path:
 
     canonical = _canonical_root(root)
     try:
-        completed = subprocess.run(
-            ["git", "-C", os.fspath(canonical), "rev-parse", "--show-toplevel"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
+        raw_top = _run_bounded_git(
+            canonical,
+            "rev-parse",
+            "--show-toplevel",
+            max_bytes=MAX_GIT_STATUS_BYTES,
         )
+    except SandboxError:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         raise _error("INVALID_ROOT", "root is not a Git worktree") from exc
-    if completed.returncode != 0:
-        raise _error("INVALID_ROOT", "root is not a Git worktree")
     try:
-        top = Path(completed.stdout.decode("utf-8").strip()).resolve(strict=True)
+        top = Path(raw_top.decode("utf-8").strip()).resolve(strict=True)
     except (OSError, RuntimeError, UnicodeError, ValueError) as exc:
         raise _error("INVALID_ROOT", "Git top level is invalid") from exc
     if top != canonical:

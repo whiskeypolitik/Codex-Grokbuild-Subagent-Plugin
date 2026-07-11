@@ -56,6 +56,8 @@ def main() -> int:
         send({"jsonrpc": "2.0", "id": 99, "result": {"protocolVersion": 1}})
     elif MODE == "bad_version":
         send({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 2}})
+    elif MODE == "float_version":
+        send({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1.0}})
     else:
         send({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}})
     session_new = read()
@@ -105,6 +107,25 @@ def main() -> int:
                 })
                 send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}})
                 return 0
+    if MODE == "malformed_permission":
+        send({
+            "jsonrpc": "2.0",
+            "id": "permission-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": SESSION_ID,
+                "toolCall": {},
+                "options": [{"optionId": "allow"}],
+            },
+        })
+        while True:
+            frame = read()
+            if frame is None:
+                return 0
+            record(frame)
+            if frame.get("method") == "session/cancel":
+                send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}})
+                return 0
     if MODE == "unknown_request":
         send({"jsonrpc": "2.0", "id": "reverse-1", "method": "session/unknown", "params": {}})
         response = read()
@@ -148,6 +169,18 @@ def main() -> int:
         send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
         sys.stdin.buffer.read()
         return 0
+    if MODE == "invalid_discriminator":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {"sessionUpdate": "invalid_extension"},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+        sys.stdin.buffer.read()
+        return 0
     if MODE == "invalid_tool_status":
         send({
             "jsonrpc": "2.0",
@@ -183,6 +216,13 @@ def main() -> int:
             },
         },
     })
+    if MODE == "stderr_late":
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+        time.sleep(0.05)
+        sys.stderr.write("e" * 262145)
+        sys.stderr.flush()
+        sys.stdin.buffer.read()
+        return 0
     send({
         "jsonrpc": "2.0",
         "method": "session/update",

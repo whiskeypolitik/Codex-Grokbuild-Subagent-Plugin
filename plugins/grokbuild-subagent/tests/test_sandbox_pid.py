@@ -53,6 +53,16 @@ class SandboxPidTests(unittest.TestCase):
         self.assertEqual(probe, (root / "a.txt").resolve())
         self.assertTrue(stat.S_ISREG(probe.stat().st_mode))
 
+    def test_validate_git_root_routes_through_bounded_helper(self) -> None:
+        root = self.repo.resolve()
+        with mock.patch.object(
+            self.sandbox,
+            "_run_bounded_git",
+            return_value=(os.fsencode(str(root)) + b"\n"),
+        ) as bounded:
+            self.assertEqual(self.sandbox.validate_git_root(root), root)
+        bounded.assert_called_once_with(root, "rev-parse", "--show-toplevel", max_bytes=self.sandbox.MAX_GIT_STATUS_BYTES)
+
     def test_invalid_non_git_subdirectory_empty_and_no_regular_probe_roots(self) -> None:
         for candidate in (self.tmp / "missing", self.tmp / "plain"):
             if candidate.name == "plain":

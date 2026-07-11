@@ -176,12 +176,28 @@ class ACPClientTests(unittest.TestCase):
         self.assertIn("error", errors[0])
 
     def test_protocol_rejects_response_id_mismatch_and_bad_protocol_version(self) -> None:
-        for mode in ("bad_id", "bad_version"):
+        for mode in ("bad_id", "bad_version", "float_version"):
             process, transport = self.spawn(mode)
             with self.assertRaises(self.acp.ACPError) as raised:
                 self.client(process, transport).run("inspect target")
             self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
             self.assert_process_stopped(process)
+
+    def test_invalid_session_update_discriminator_is_protocol_error(self) -> None:
+        process, transport = self.spawn("invalid_discriminator")
+        with self.assertRaises(self.acp.ACPError) as raised:
+            self.client(process, transport).run("inspect target")
+        self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+        self.assert_process_stopped(process)
+
+    def test_malformed_permission_request_is_protocol_error_before_policy_cancel(self) -> None:
+        process, transport = self.spawn("malformed_permission")
+        with self.assertRaises(self.acp.ACPError) as raised:
+            self.client(process, transport).run("inspect target")
+        self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+        frames = [json.loads(line) for line in self.frames.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(frame.get("id") == "permission-1" and "result" in frame for frame in frames))
+        self.assert_process_stopped(process)
 
     def test_protocol_rejects_invalid_json_rpc_request_id_types(self) -> None:
         for mode in ("bad_bool_id", "bad_fractional_id", "bad_large_id"):
@@ -239,6 +255,13 @@ class ACPClientTests(unittest.TestCase):
                 self.client(process, transport).run("inspect target")
             self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
             self.assertIsNotNone(process.poll())
+
+    def test_late_stderr_overflow_overrides_prompt_success(self) -> None:
+        process, transport = self.spawn("stderr_late")
+        with self.assertRaises(self.acp.ACPError) as raised:
+            self.client(process, transport).run("inspect target")
+        self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+        self.assert_process_stopped(process)
 
     def test_callback_only_cancellation_token_does_not_signal_process(self) -> None:
         token = self.acp.CancellationToken()

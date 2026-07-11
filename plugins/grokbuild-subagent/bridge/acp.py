@@ -30,6 +30,7 @@ PROTOCOL_GRACE_SECONDS = 5.0
 TERM_GRACE_SECONDS = 5.0
 
 _STATUS_VALUES = frozenset({"pending", "in_progress", "completed", "failed"})
+_PERMISSION_OPTION_KINDS = frozenset({"allow_once", "allow_always", "reject_once", "reject_always"})
 _ERROR_CODES = frozenset(
     {
         "GROK_EXEC_ERROR",
@@ -453,8 +454,7 @@ class ACPClient:
             self._reverse_ids.add(request_id)
             if method == "session/request_permission":
                 params = frame.get("params")
-                if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
-                    raise ACPError("ACP_PROTOCOL_ERROR", "permission request session is invalid")
+                self._validate_permission_request(params)
                 self._request_cancel()
                 self._send({
                     "jsonrpc": "2.0",
@@ -504,7 +504,26 @@ class ACPClient:
             if status != "unknown" and status not in _STATUS_VALUES:
                 raise ACPError("ACP_PROTOCOL_ERROR", "tool status is invalid")
             self._add_event("tool_call" if discriminator == "tool_call" else "tool_update", status)
-        # Unknown discriminators are ACP extension notifications and are ignored.
+        else:
+            raise ACPError("ACP_PROTOCOL_ERROR", "session/update discriminator is invalid")
+
+    def _validate_permission_request(self, params: Any) -> None:
+        if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
+            raise ACPError("ACP_PROTOCOL_ERROR", "permission request session is invalid")
+        tool_call = params.get("toolCall")
+        if not isinstance(tool_call, dict) or not isinstance(tool_call.get("toolCallId"), str):
+            raise ACPError("ACP_PROTOCOL_ERROR", "permission request tool call is invalid")
+        options = params.get("options")
+        if not isinstance(options, list):
+            raise ACPError("ACP_PROTOCOL_ERROR", "permission request options are invalid")
+        for option in options:
+            if (
+                not isinstance(option, dict)
+                or not isinstance(option.get("optionId"), str)
+                or not isinstance(option.get("name"), str)
+                or option.get("kind") not in _PERMISSION_OPTION_KINDS
+            ):
+                raise ACPError("ACP_PROTOCOL_ERROR", "permission request option is invalid")
 
     @staticmethod
     def _text_values(content: Any) -> tuple[str, ...]:
@@ -560,7 +579,7 @@ class ACPClient:
             })
             initialize = self._receive_until_response(1)["result"]
             version = initialize.get("protocolVersion")
-            if isinstance(version, bool) or version != 1:
+            if type(version) is not int or version != 1:
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP protocol version is not 1")
             self._send({
                 "jsonrpc": "2.0",
@@ -613,6 +632,8 @@ class ACPClient:
                 join = getattr(self.transport, "join", None)
                 if callable(join):
                     join(_remaining(self.deadline))
+                if getattr(self.transport, "overflowed", False):
+                    raise ACPError("OUTPUT_OVERFLOW", "ACP bounded stream overflowed")
             return
         # A failed exchange gets one bounded protocol-grace window while the
         # peer can consume session/cancel and finish its own response. Keep
@@ -669,6 +690,8 @@ class ACPClient:
                 self._stderr_path.chmod(0o600)
             except OSError:
                 pass
+        if getattr(self.transport, "overflowed", False):
+            raise ACPError("OUTPUT_OVERFLOW", "ACP bounded stream overflowed")
 
 
 __all__ = [
