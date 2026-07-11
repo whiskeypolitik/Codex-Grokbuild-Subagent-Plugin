@@ -1,0 +1,17 @@
+{
+  "name": "grokbuild_subagent",
+  "enabled": true,
+  "disabled_reason": null,
+  "transport": {
+    "type": "stdio",
+    "command": "/opt/homebrew/bin/python3",
+    "args": ["-m", "bridge.server"],
+    "env": null,
+    "env_vars": [],
+    "cwd": "/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent"
+  },
+  "enabled_tools": ["grok_review", "grok_task"],
+  "disabled_tools": null,
+  "startup_timeout_sec": 30.0,
+  "tool_timeout_sec": 300.0
+}
