@@ -220,6 +220,41 @@ class RunnerRootTests(unittest.TestCase):
             prompt,
         )
 
+    def test_exact_max_prompt_bytes_is_accepted_with_fixed_wrapper(self) -> None:
+        runner = self.require_runner()
+        from bridge.contracts import MAX_PROMPT_BYTES, build_prompt
+
+        user_prompt = "p" * MAX_PROMPT_BYTES
+        with mock.patch.object(runner, "GROK_BIN", self.fake_grok):
+            with mock.patch.dict(os.environ, {"FAKE_GROK_MODE": "valid"}, clear=False):
+                result = runner.execute(
+                    "review",
+                    {"root": str(self.review_root), "prompt": user_prompt},
+                    None,
+                )
+
+        self.assertEqual(result["outcome"], "ok")
+        self.assertEqual(result["code"], None)
+        self.assertEqual(result["report"]["status"], "DONE")
+        generated = Path(result["artifacts"]["prompt"]).read_bytes()
+        self.assertEqual(generated, build_prompt("review", user_prompt).encode("utf-8"))
+        self.assertGreater(len(generated), MAX_PROMPT_BYTES)
+
+    def test_pre_run_invalid_input_has_null_artifacts_and_contract_shape(self) -> None:
+        runner = self.require_runner()
+        from bridge.contracts import result_payload
+
+        injected = runner.BridgeFailure("INVALID_INPUT", "generated prompt rejected")
+        with mock.patch.object(runner, "build_prompt", side_effect=injected):
+            result = runner.execute(
+                "review",
+                {"root": str(self.review_root), "prompt": "Inspect the fixture."},
+                None,
+            )
+
+        self.assertEqual(result, result_payload("error", "INVALID_INPUT", None, None))
+        self.assertIsNone(result["artifacts"])
+
     def test_task_revalidates_worktree_and_uses_task_argv(self) -> None:
         runner = self.require_runner()
         calls: list[str] = []

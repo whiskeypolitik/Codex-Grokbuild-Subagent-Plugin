@@ -20,6 +20,7 @@ from typing import Any
 
 from .contracts import (
     MAX_ROOT_BYTES,
+    MAX_PROMPT_BYTES,
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
     BridgeFailure,
@@ -43,6 +44,7 @@ _STREAM_CHUNK_BYTES = 65536
 _ARTIFACT_DIR_MODE = 0o700
 _ARTIFACT_FILE_MODE = 0o600
 _RUNS_RELATIVE = Path("Library") / "Application Support" / "grokbuild-subagent" / "runs"
+_PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"})
 
 
 def _failure(code: str, message: str = "") -> BridgeFailure:
@@ -605,6 +607,18 @@ def _result_with_artifacts(
     return result_payload(outcome, code, report, artifacts)
 
 
+def _build_prompt_bytes(mode: str, user_prompt: str) -> bytes:
+    """Build the final prompt and bound it to input bytes plus fixed wrapper bytes."""
+
+    prompt_bytes = build_prompt(mode, user_prompt).encode("utf-8")
+    user_prompt_bytes = user_prompt.encode("utf-8")
+    wrapper_bytes = len(prompt_bytes) - len(user_prompt_bytes)
+    generated_prompt_limit = MAX_PROMPT_BYTES + wrapper_bytes
+    if len(prompt_bytes) > generated_prompt_limit:
+        raise _failure("INVALID_INPUT", "generated prompt exceeds its byte bound")
+    return prompt_bytes
+
+
 def _require_budget(deadline: float, message: str) -> None:
     if time.monotonic() >= deadline:
         raise _failure("GROK_TIMEOUT", message)
@@ -639,13 +653,10 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
         if _is_cancelled(cancellation):
             raise _failure("GROK_CANCELLED", "run cancelled before launch")
 
+        prompt_bytes = _build_prompt_bytes(mode, parsed.prompt)
         run_dir = create_run()
         artifacts = _artifact_paths(run_dir)
         prompt_path = Path(artifacts["prompt"])
-        prompt_text = build_prompt(mode, parsed.prompt)
-        prompt_bytes = prompt_text.encode("utf-8")
-        if len(prompt_bytes) > 65536:
-            raise _failure("INVALID_INPUT", "prompt exceeds its byte bound")
         _write_private(prompt_path, prompt_bytes)
 
         _require_budget(host_deadline, "MCP tool budget expired before version probe")
@@ -688,16 +699,13 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
         _write_json_private(Path(artifacts["result"]), result)
         return result
     except BridgeFailure as failure:
-        safe_artifacts = artifacts if artifacts is not None else None
+        safe_artifacts = (
+            None if failure.code in _PRE_RUN_FAILURE_CODES else artifacts
+        )
         try:
             result = _result_with_artifacts("error", failure.code, None, safe_artifacts)
         except BridgeFailure:
-            result = {
-                "outcome": "error",
-                "code": failure.code,
-                "report": None,
-                "artifacts": safe_artifacts,
-            }
+            result = _result_with_artifacts("error", "ARTIFACT_ERROR", None, None)
         if artifacts is not None:
             try:
                 _write_private(Path(artifacts["stdout"]), stdout[:MAX_STDOUT_BYTES])
@@ -717,12 +725,7 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
                 pass
         return result
     except Exception:
-        result = {
-            "outcome": "error",
-            "code": "ARTIFACT_ERROR",
-            "report": None,
-            "artifacts": artifacts,
-        }
+        result = _result_with_artifacts("error", "ARTIFACT_ERROR", None, artifacts)
         if artifacts is not None:
             try:
                 _write_json_private(Path(artifacts["result"]), result)
