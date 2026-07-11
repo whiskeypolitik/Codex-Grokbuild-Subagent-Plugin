@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import selectors
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +23,10 @@ REAL_GROK = "/Users/andrewgordon/.grok/bin/grok"
 
 sys.path.insert(0, str(PLUGIN_ROOT))
 
-from bridge import contracts, server  # noqa: E402
+from bridge import contracts, runner, server  # noqa: E402
+
+
+FAKE_GROK = PLUGIN_ROOT / "tests" / "fixtures" / "fake_grok.py"
 
 
 def _line(process: subprocess.Popen[str], timeout: float = 2.0) -> dict[str, Any]:
@@ -119,6 +125,26 @@ def _call_message(request_id: int) -> dict[str, Any]:
     }
 
 
+def _pid_is_dead(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _process_group_is_dead(process_group: int) -> bool:
+    try:
+        os.killpg(process_group, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
 def _injected_smoke() -> dict[str, Any]:
     cancelled = threading.Event()
 
@@ -138,32 +164,89 @@ def _injected_smoke() -> dict[str, Any]:
     assert cancelled.is_set()
     assert cancellation_messages[0]["result"]["structuredContent"]["code"] == "GROK_CANCELLED"
 
-    child_deadline = 0.02
-    cleanup_reserve = 0.08
+    child_deadline = 0.20
+    cleanup_reserve = 0.30
     host_deadline = child_deadline + cleanup_reserve
 
-    def timeout_runner(mode: str, arguments: dict[str, str], token: Any) -> dict[str, Any]:
-        time.sleep(child_deadline * 1.5)
-        return contracts.result_payload("error", "GROK_TIMEOUT", None, None)
+    class _ResponseGateWriter(io.StringIO):
+        def __init__(self, ready: threading.Event) -> None:
+            super().__init__()
+            self.ready = ready
 
-    started = time.monotonic()
-    output = io.StringIO()
-    server.serve_stdio(
-        io.StringIO(
-            json.dumps(_call_message(11))
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "id": 12, "method": "shutdown", "params": {}})
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "method": "exit"})
-            + "\n"
-        ),
-        output,
-        execute_fn=timeout_runner,
-    )
-    elapsed = time.monotonic() - started
-    timeout_messages = [json.loads(line) for line in output.getvalue().splitlines()]
-    assert elapsed < host_deadline
-    assert timeout_messages[0]["result"]["structuredContent"]["code"] == "GROK_TIMEOUT"
+        def write(self, value: str) -> int:
+            written = super().write(value)
+            if value.strip():
+                self.ready.set()
+            return written
+
+    class _ResponseGateReader:
+        def __init__(self, call: dict[str, Any], ready: threading.Event) -> None:
+            self._lines = iter(
+                (
+                    json.dumps(call) + "\n",
+                    json.dumps({"jsonrpc": "2.0", "id": 12, "method": "shutdown", "params": {}}) + "\n",
+                    json.dumps({"jsonrpc": "2.0", "method": "exit"}) + "\n",
+                )
+            )
+            self._ready = ready
+            self._first = True
+
+        def readline(self) -> str:
+            if self._first:
+                self._first = False
+                return next(self._lines)
+            self._ready.wait(timeout=host_deadline)
+            return next(self._lines)
+
+    with tempfile.TemporaryDirectory(prefix="grokbuild-mcp-smoke-", dir="/private/tmp") as home_text:
+        home = Path(home_text)
+        argv_file = home / "fake-argv.json"
+        descendant_pid_file = home / "descendant.pid"
+        descendant_status_file = home / "descendant-status.json"
+        environment = {
+            "HOME": str(home),
+            "FAKE_GROK_MODE": "timeout",
+            "FAKE_GROK_SLEEP": "5",
+            "FAKE_GROK_ARGV_FILE": str(argv_file),
+            "FAKE_GROK_CHILD_PID_FILE": str(descendant_pid_file),
+            "FAKE_GROK_DESCENDANT_STATUS_FILE": str(descendant_status_file),
+        }
+
+        def timeout_runner(mode: str, arguments: dict[str, str], token: Any) -> dict[str, Any]:
+            return runner.execute(mode, arguments, token)
+
+        ready = threading.Event()
+        output = _ResponseGateWriter(ready)
+        started = time.monotonic()
+        with mock.patch.object(runner, "GROK_BIN", FAKE_GROK), mock.patch.object(
+            runner, "DEFAULT_WALL_TIMEOUT_SEC", child_deadline
+        ), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", cleanup_reserve), mock.patch.object(
+            runner, "MCP_TOOL_TIMEOUT_SEC", host_deadline
+        ), mock.patch.object(server, "MCP_TOOL_TIMEOUT_SEC", host_deadline), mock.patch.dict(
+            os.environ, environment, clear=False
+        ):
+            server.serve_stdio(_ResponseGateReader(_call_message(11), ready), output, execute_fn=timeout_runner)
+        elapsed = time.monotonic() - started
+        timeout_messages = [json.loads(line) for line in output.getvalue().splitlines()]
+        timeout_call = next(message for message in timeout_messages if message.get("id") == 11)
+        timeout_payload = timeout_call["result"]["structuredContent"]
+        assert timeout_payload["code"] == "GROK_TIMEOUT"
+        artifacts = timeout_payload["artifacts"]
+        assert isinstance(artifacts, dict)
+        assert all(Path(path).exists() for path in artifacts.values())
+        assert Path(artifacts["result"]).read_text(encoding="utf-8")
+        assert descendant_pid_file.exists()
+        assert descendant_status_file.exists()
+        descendant_pid = int(descendant_pid_file.read_text(encoding="ascii"))
+        descendant_status = json.loads(descendant_status_file.read_text(encoding="utf-8"))
+        child_pid = int(descendant_status["parent_pid"])
+        child_reaped = _pid_is_dead(child_pid)
+        descendant_reaped = _pid_is_dead(descendant_pid)
+        process_group_reaped = _process_group_is_dead(child_pid)
+        assert descendant_status["descendant_returncode"] is not None
+        assert child_reaped and descendant_reaped and process_group_reaped
+        artifacts_complete = all(Path(path).is_file() for key, path in artifacts.items() if key != "run_dir")
+        assert elapsed < host_deadline
 
     disconnected = threading.Event()
 
@@ -178,7 +261,16 @@ def _injected_smoke() -> dict[str, Any]:
     disconnect_messages = [json.loads(line) for line in output.getvalue().splitlines()]
     assert disconnected.is_set()
     assert disconnect_messages[0]["result"]["structuredContent"]["code"] == "GROK_CANCELLED"
-    return {"cancellation": True, "timeout_elapsed_sec": round(elapsed, 4), "disconnect": True}
+    return {
+        "cancellation": True,
+        "timeout_code": timeout_payload["code"],
+        "timeout_elapsed_sec": round(elapsed, 4),
+        "host_deadline_sec": host_deadline,
+        "child_reaped": child_reaped,
+        "process_group_reaped": process_group_reaped,
+        "artifacts_complete": artifacts_complete,
+        "disconnect": True,
+    }
 
 
 def main() -> None:

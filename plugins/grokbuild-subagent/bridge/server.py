@@ -101,7 +101,11 @@ def _safe_payload(value: Any, *, cancelled: bool = False) -> dict[str, Any]:
     """Keep only the typed result fields and never echo child output."""
 
     if cancelled:
-        return result_payload("error", "GROK_CANCELLED", None, None)
+        artifacts = value.get("artifacts") if isinstance(value, Mapping) else None
+        try:
+            return result_payload("error", "GROK_CANCELLED", None, artifacts)
+        except (BridgeFailure, TypeError, ValueError):
+            return result_payload("error", "GROK_CANCELLED", None, None)
     if not isinstance(value, Mapping):
         return result_payload("error", "ARTIFACT_ERROR", None, None)
     outcome = value.get("outcome")

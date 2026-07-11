@@ -186,6 +186,41 @@ class ServerTestCase(unittest.TestCase):
         self.assertTrue(calls[0]["result"]["isError"])
         self.assertEqual(calls[0]["result"]["structuredContent"]["code"], "GROK_CANCELLED")
 
+    def test_cancellation_preserves_runner_validated_artifacts(self) -> None:
+        artifacts = {
+            "run_dir": "/private/tmp/fake-run",
+            "result": "/private/tmp/fake-run/result.json",
+        }
+
+        def execute(mode: str, tool_input: Any, cancellation: Any) -> dict[str, Any]:
+            while not cancellation.is_cancelled():
+                time.sleep(0.002)
+            contracts = importlib.import_module("bridge.contracts")
+            return contracts.result_payload("error", "GROK_CANCELLED", None, artifacts)
+
+        messages = self.run_server(
+            _transcript(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}}},
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+            ),
+            execute_fn=execute,
+        )
+        payload = messages[0]["result"]["structuredContent"]
+        self.assertEqual(payload["code"], "GROK_CANCELLED")
+        self.assertEqual(payload["artifacts"], artifacts)
+
+    def test_offline_smoke_timeout_proves_scaled_runner_cleanup_and_artifacts(self) -> None:
+        smoke = importlib.import_module("scripts.mcp_smoke")
+        evidence = smoke._injected_smoke()
+        self.assertEqual(evidence.get("timeout_code"), "GROK_TIMEOUT")
+        self.assertTrue(evidence.get("child_reaped"))
+        self.assertTrue(evidence.get("process_group_reaped"))
+        self.assertTrue(evidence.get("artifacts_complete"))
+        self.assertLess(
+            evidence.get("timeout_elapsed_sec", 999.0),
+            evidence.get("host_deadline_sec", -1.0),
+        )
+
     def test_stdin_eof_cancels_one_active_call_before_server_exit(self) -> None:
         reaped = threading.Event()
 
