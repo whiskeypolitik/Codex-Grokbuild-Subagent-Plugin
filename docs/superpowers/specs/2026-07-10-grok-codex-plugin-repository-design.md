@@ -1,5 +1,7 @@
 # Grok Codex Plugin Repository Design
 
+> **Historical / superseded (2026-07-11):** This document records the removed plain-output, five-header bridge. It is retained unchanged for historical context. The authoritative ACP replacement is [2026-07-11-grokbuild-acp-bridge-design.md](2026-07-11-grokbuild-acp-bridge-design.md), with execution details in [2026-07-11-grokbuild-acp-bridge.md](../plans/2026-07-11-grokbuild-acp-bridge.md).
+
 ## Purpose
 
 Create a small, capable personal Codex plugin that lets a coordinator delegate

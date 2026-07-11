@@ -1,5 +1,7 @@
 # GrokBuild MCP Subagent Bridge Implementation Plan
 
+> **Historical / superseded (2026-07-11):** This document plans the removed plain-output, five-header bridge and is retained unchanged for historical context. The authoritative ACP replacement is [2026-07-11-grokbuild-acp-bridge-design.md](../specs/2026-07-11-grokbuild-acp-bridge-design.md), with execution details in this plan's successor [2026-07-11-grokbuild-acp-bridge.md](2026-07-11-grokbuild-acp-bridge.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build and locally install a small personal Codex plugin exposing exactly `grok_review` and `grok_task`, backed by the local GrokBuild CLI and usable from Codex tasks rooted in any repository.
