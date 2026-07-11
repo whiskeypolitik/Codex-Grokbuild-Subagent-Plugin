@@ -107,6 +107,32 @@ def main() -> int:
                 })
                 send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}})
                 return 0
+    if MODE in {"permission_bad_status", "permission_bad_kind", "permission_bad_title"}:
+        tool_call = {"toolCallId": "tool-1"}
+        if MODE == "permission_bad_status":
+            tool_call["status"] = "invented"
+        elif MODE == "permission_bad_kind":
+            tool_call["kind"] = "invented"
+        else:
+            tool_call["title"] = 7
+        send({
+            "jsonrpc": "2.0",
+            "id": "permission-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": SESSION_ID,
+                "toolCall": tool_call,
+                "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+            },
+        })
+        while True:
+            frame = read()
+            if frame is None:
+                return 0
+            record(frame)
+            if frame.get("method") == "session/cancel":
+                send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}})
+                return 0
     if MODE == "malformed_permission":
         send({
             "jsonrpc": "2.0",
@@ -169,6 +195,26 @@ def main() -> int:
         send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
         sys.stdin.buffer.read()
         return 0
+    if MODE == "official_updates":
+        updates = [
+            {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "user"}},
+            {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private"}},
+            {"sessionUpdate": "available_commands_update", "availableCommands": []},
+            {"sessionUpdate": "current_mode_update", "currentModeId": "default"},
+            {"sessionUpdate": "config_option_update", "configOptions": []},
+            {"sessionUpdate": "session_info_update", "title": "private"},
+            {"sessionUpdate": "usage_update", "used": 1, "size": 2},
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}},
+        ]
+        for update in updates:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SESSION_ID, "update": update},
+            })
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+        sys.stdin.buffer.read()
+        return 0
     if MODE in {"malformed_tool_call", "malformed_tool_update", "malformed_plan", "malformed_content"}:
         if MODE == "malformed_tool_call":
             update = {"sessionUpdate": "tool_call", "status": "pending"}
@@ -182,6 +228,29 @@ def main() -> int:
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {"sessionId": SESSION_ID, "update": update},
+        })
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+        sys.stdin.buffer.read()
+        return 0
+    if MODE.startswith("malformed_resource_"):
+        if MODE == "malformed_resource_empty":
+            resource = {}
+        elif MODE == "malformed_resource_missing_uri":
+            resource = {"text": "private"}
+        elif MODE == "malformed_resource_bad_text":
+            resource = {"uri": "file:///x", "text": 7}
+        else:
+            resource = {"uri": "file:///x", "blob": 7}
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "resource", "resource": resource},
+                },
+            },
         })
         send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
         sys.stdin.buffer.read()

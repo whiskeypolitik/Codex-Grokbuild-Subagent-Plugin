@@ -30,10 +30,28 @@ PROTOCOL_GRACE_SECONDS = 5.0
 TERM_GRACE_SECONDS = 5.0
 
 _STATUS_VALUES = frozenset({"pending", "in_progress", "completed", "failed"})
+_TOOL_KIND_VALUES = frozenset(
+    {"read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"}
+)
 _STOP_REASON_VALUES = frozenset({"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"})
 _PLAN_PRIORITY_VALUES = frozenset({"high", "medium", "low"})
 _PLAN_STATUS_VALUES = frozenset({"pending", "in_progress", "completed"})
 _PERMISSION_OPTION_KINDS = frozenset({"allow_once", "allow_always", "reject_once", "reject_always"})
+_SESSION_UPDATE_VALUES = frozenset(
+    {
+        "user_message_chunk",
+        "agent_message_chunk",
+        "agent_thought_chunk",
+        "tool_call",
+        "tool_call_update",
+        "plan",
+        "available_commands_update",
+        "current_mode_update",
+        "config_option_update",
+        "session_info_update",
+        "usage_update",
+    }
+)
 _ERROR_CODES = frozenset(
     {
         "GROK_EXEC_ERROR",
@@ -533,6 +551,13 @@ class ACPClient:
         if not isinstance(update, dict) or not isinstance(update.get("sessionUpdate"), str):
             raise ACPError("ACP_PROTOCOL_ERROR", "session/update payload is invalid")
         discriminator = update["sessionUpdate"]
+        if discriminator not in _SESSION_UPDATE_VALUES:
+            raise ACPError("ACP_PROTOCOL_ERROR", "session/update discriminator is invalid")
+        if discriminator in {"user_message_chunk", "agent_thought_chunk"}:
+            self._validate_content_chunk(update)
+            if discriminator == "agent_thought_chunk":
+                return
+            return
         if discriminator == "agent_message_chunk":
             self._add_event("agent_message", "unknown")
             for text in self._text_values(update.get("content")):
@@ -544,26 +569,155 @@ class ACPClient:
             self._validate_plan_entries(update.get("entries"))
             self._add_event("plan", "unknown")
         elif discriminator in {"tool_call", "tool_call_update"}:
-            tool_call_id = update.get("toolCallId")
-            if not isinstance(tool_call_id, str):
-                raise ACPError("ACP_PROTOCOL_ERROR", "tool call ID is invalid")
-            if discriminator == "tool_call" and not isinstance(update.get("title"), str):
-                raise ACPError("ACP_PROTOCOL_ERROR", "tool call title is invalid")
+            self._validate_tool_call(update, require_title=discriminator == "tool_call")
             status: Any = update.get("status")
             if status is None:
                 status = "unknown"
             elif status not in _STATUS_VALUES:
                 raise ACPError("ACP_PROTOCOL_ERROR", "tool status is invalid")
             self._add_event("tool_call" if discriminator == "tool_call" else "tool_update", status)
+        elif discriminator == "available_commands_update":
+            self._validate_available_commands(update.get("availableCommands"))
+        elif discriminator == "current_mode_update":
+            if not isinstance(update.get("currentModeId"), str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "current mode ID is invalid")
+        elif discriminator == "config_option_update":
+            self._validate_config_options(update.get("configOptions"))
+        elif discriminator == "session_info_update":
+            self._validate_optional_string(update, "title")
+            self._validate_optional_string(update, "updatedAt")
+            self._validate_meta(update)
+        elif discriminator == "usage_update":
+            used = update.get("used")
+            size = update.get("size")
+            if not self._is_uint64(used) or not self._is_uint64(size):
+                raise ACPError("ACP_PROTOCOL_ERROR", "usage counters are invalid")
+            cost = update.get("cost")
+            if cost is not None:
+                if not isinstance(cost, dict) or isinstance(cost.get("amount"), bool) or not isinstance(
+                    cost.get("amount"), (int, float)
+                ) or not isinstance(cost.get("currency"), str):
+                    raise ACPError("ACP_PROTOCOL_ERROR", "usage cost is invalid")
+                self._validate_meta(cost)
+            self._validate_meta(update)
         else:
             raise ACPError("ACP_PROTOCOL_ERROR", "session/update discriminator is invalid")
+
+    @staticmethod
+    def _validate_meta(value: Any) -> None:
+        if "_meta" in value and value["_meta"] is not None and not isinstance(value["_meta"], dict):
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP metadata is invalid")
+
+    @staticmethod
+    def _validate_optional_string(value: dict[str, object], key: str) -> None:
+        if key in value and value[key] is not None and not isinstance(value[key], str):
+            raise ACPError("ACP_PROTOCOL_ERROR", f"{key} is invalid")
+
+    @staticmethod
+    def _is_uint64(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**64 - 1
+
+    @staticmethod
+    def _is_uint32(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**32 - 1
+
+    @classmethod
+    def _validate_content_chunk(cls, update: dict[str, object]) -> None:
+        if "content" not in update:
+            raise ACPError("ACP_PROTOCOL_ERROR", "content chunk is missing content")
+        cls._validate_content_block(update["content"])
+        message_id = update.get("messageId")
+        if message_id is not None and not isinstance(message_id, str):
+            raise ACPError("ACP_PROTOCOL_ERROR", "content chunk message ID is invalid")
+        cls._validate_meta(update)
+
+    @classmethod
+    def _validate_available_commands(cls, commands: Any) -> None:
+        if not isinstance(commands, list):
+            raise ACPError("ACP_PROTOCOL_ERROR", "available commands are invalid")
+        for command in commands:
+            if not isinstance(command, dict) or not isinstance(command.get("name"), str) or not isinstance(
+                command.get("description"), str
+            ):
+                raise ACPError("ACP_PROTOCOL_ERROR", "available command is invalid")
+            command_input = command.get("input")
+            if command_input is not None and not isinstance(command_input, dict):
+                raise ACPError("ACP_PROTOCOL_ERROR", "available command input is invalid")
+            cls._validate_meta(command)
+
+    @classmethod
+    def _validate_config_options(cls, options: Any) -> None:
+        if not isinstance(options, list):
+            raise ACPError("ACP_PROTOCOL_ERROR", "configuration options are invalid")
+        for option in options:
+            if not isinstance(option, dict) or not isinstance(option.get("id"), str) or not isinstance(
+                option.get("name"), str
+            ):
+                raise ACPError("ACP_PROTOCOL_ERROR", "configuration option is invalid")
+            option_type = option.get("type")
+            if option_type not in {"select", "boolean"}:
+                raise ACPError("ACP_PROTOCOL_ERROR", "configuration option type is invalid")
+            if option_type == "select":
+                if not isinstance(option.get("currentValue"), str) or not isinstance(option.get("options"), list):
+                    raise ACPError("ACP_PROTOCOL_ERROR", "select configuration option is invalid")
+            elif not isinstance(option.get("currentValue"), bool):
+                raise ACPError("ACP_PROTOCOL_ERROR", "boolean configuration option is invalid")
+            cls._validate_optional_string(option, "description")
+            category = option.get("category")
+            if category is not None and not isinstance(category, str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "configuration option category is invalid")
+            cls._validate_meta(option)
+
+    @classmethod
+    def _validate_tool_call(cls, tool_call: Any, *, require_title: bool = False) -> None:
+        if not isinstance(tool_call, dict) or not isinstance(tool_call.get("toolCallId"), str):
+            raise ACPError("ACP_PROTOCOL_ERROR", "tool call ID is invalid")
+        if require_title and not isinstance(tool_call.get("title"), str):
+            raise ACPError("ACP_PROTOCOL_ERROR", "tool call title is invalid")
+        if "title" in tool_call and tool_call["title"] is not None and not isinstance(tool_call["title"], str):
+            raise ACPError("ACP_PROTOCOL_ERROR", "tool call title is invalid")
+        kind = tool_call.get("kind")
+        if kind is not None and kind not in _TOOL_KIND_VALUES:
+            raise ACPError("ACP_PROTOCOL_ERROR", "tool call kind is invalid")
+        status = tool_call.get("status")
+        if status is not None and status not in _STATUS_VALUES:
+            raise ACPError("ACP_PROTOCOL_ERROR", "tool call status is invalid")
+        content = tool_call.get("content")
+        if content is not None:
+            if not isinstance(content, list):
+                raise ACPError("ACP_PROTOCOL_ERROR", "tool call content is invalid")
+            for item in content:
+                if not isinstance(item, dict) or item.get("type") not in {"content", "diff", "terminal"}:
+                    raise ACPError("ACP_PROTOCOL_ERROR", "tool call content item is invalid")
+                if item["type"] == "content":
+                    if "content" not in item:
+                        raise ACPError("ACP_PROTOCOL_ERROR", "tool call content item is invalid")
+                    cls._validate_content_block(item["content"])
+                elif item["type"] == "diff":
+                    if not isinstance(item.get("path"), str) or not isinstance(item.get("newText"), str):
+                        raise ACPError("ACP_PROTOCOL_ERROR", "tool call diff is invalid")
+                    cls._validate_optional_string(item, "oldText")
+                elif not isinstance(item.get("terminalId"), str):
+                    raise ACPError("ACP_PROTOCOL_ERROR", "tool call terminal is invalid")
+                cls._validate_meta(item)
+        locations = tool_call.get("locations")
+        if locations is not None:
+            if not isinstance(locations, list):
+                raise ACPError("ACP_PROTOCOL_ERROR", "tool call locations are invalid")
+            for location in locations:
+                if not isinstance(location, dict) or not isinstance(location.get("path"), str):
+                    raise ACPError("ACP_PROTOCOL_ERROR", "tool call location is invalid")
+                line = location.get("line")
+                if line is not None and not cls._is_uint32(line):
+                    raise ACPError("ACP_PROTOCOL_ERROR", "tool call location line is invalid")
+                cls._validate_meta(location)
+        cls._validate_meta(tool_call)
 
     def _validate_permission_request(self, params: Any) -> None:
         if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
             raise ACPError("ACP_PROTOCOL_ERROR", "permission request session is invalid")
         tool_call = params.get("toolCall")
-        if not isinstance(tool_call, dict) or not isinstance(tool_call.get("toolCallId"), str):
-            raise ACPError("ACP_PROTOCOL_ERROR", "permission request tool call is invalid")
+        self._validate_tool_call(tool_call)
         options = params.get("options")
         if not isinstance(options, list):
             raise ACPError("ACP_PROTOCOL_ERROR", "permission request options are invalid")
@@ -575,9 +729,11 @@ class ACPClient:
                 or option.get("kind") not in _PERMISSION_OPTION_KINDS
             ):
                 raise ACPError("ACP_PROTOCOL_ERROR", "permission request option is invalid")
+            self._validate_meta(option)
+        self._validate_meta(params)
 
-    @staticmethod
-    def _validate_content_block(content: Any) -> None:
+    @classmethod
+    def _validate_content_block(cls, content: Any) -> None:
         if not isinstance(content, dict):
             raise ACPError("ACP_PROTOCOL_ERROR", "message content is invalid")
         block_type = content.get("type")
@@ -591,8 +747,25 @@ class ACPClient:
             if not isinstance(content.get("name"), str) or not isinstance(content.get("uri"), str):
                 raise ACPError("ACP_PROTOCOL_ERROR", "resource link content is invalid")
         elif block_type == "resource":
-            if not isinstance(content.get("resource"), dict):
+            resource = content.get("resource")
+            if not isinstance(resource, dict):
                 raise ACPError("ACP_PROTOCOL_ERROR", "embedded resource content is invalid")
+            if not isinstance(resource.get("uri"), str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "embedded resource URI is invalid")
+            has_text = "text" in resource
+            has_blob = "blob" in resource
+            if not has_text and not has_blob:
+                raise ACPError("ACP_PROTOCOL_ERROR", "embedded resource payload is invalid")
+            if has_text and not isinstance(resource.get("text"), str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "embedded resource text is invalid")
+            if has_blob and not isinstance(resource.get("blob"), str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "embedded resource blob is invalid")
+            if "mimeType" in resource and resource["mimeType"] is not None and not isinstance(
+                resource["mimeType"], str
+            ):
+                raise ACPError("ACP_PROTOCOL_ERROR", "embedded resource MIME type is invalid")
+            cls._validate_meta(resource)
+            cls._validate_meta(content)
         else:
             raise ACPError("ACP_PROTOCOL_ERROR", "message content block type is invalid")
 

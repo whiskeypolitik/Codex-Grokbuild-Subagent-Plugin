@@ -217,6 +217,39 @@ class ACPClientTests(unittest.TestCase):
         )
         self.assert_process_stopped(process)
 
+    def test_all_official_unprojected_session_updates_are_validated_and_discarded(self) -> None:
+        process, transport = self.spawn("official_updates")
+        result = self.client(process, transport, mode="official_updates").run("inspect target")
+        self.assertEqual(result.final_message, "done")
+        self.assertEqual(
+            [(event.kind, event.status) for event in result.event_summaries],
+            [("agent_message", "unknown")],
+        )
+        self.assert_process_stopped(process)
+
+    def test_embedded_resource_nested_shapes_are_protocol_errors(self) -> None:
+        for mode in (
+            "malformed_resource_empty",
+            "malformed_resource_missing_uri",
+            "malformed_resource_bad_text",
+            "malformed_resource_bad_blob",
+        ):
+            process, transport = self.spawn(mode)
+            with self.assertRaises(self.acp.ACPError) as raised:
+                self.client(process, transport, mode=mode).run("inspect target")
+            self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+            self.assert_process_stopped(process)
+
+    def test_permission_tool_call_binding_fields_are_protocol_validated_before_cancel(self) -> None:
+        for mode in ("permission_bad_status", "permission_bad_kind", "permission_bad_title"):
+            process, transport = self.spawn(mode)
+            with self.assertRaises(self.acp.ACPError) as raised:
+                self.client(process, transport, mode=mode).run("inspect target")
+            self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+            frames = [json.loads(line) for line in self.frames.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(frame.get("id") == "permission-1" and "result" in frame for frame in frames))
+            self.assert_process_stopped(process)
+
     def test_invalid_tool_status_is_protocol_error(self) -> None:
         for mode in ("invalid_tool_status", "explicit_unknown_status"):
             process, transport = self.spawn(mode)
