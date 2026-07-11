@@ -22,7 +22,7 @@ from .contracts import (
     BridgeFailure,
     ChangedFile,
     EventSummary,
-    MAX_PROMPT_BYTES,
+    MAX_WRAPPED_PROMPT_BYTES,
     MAX_ROOT_BYTES,
     result_payload,
     build_prompt,
@@ -37,6 +37,8 @@ DEFAULT_WALL_TIMEOUT_SEC = 240
 CLEANUP_RESERVE_SEC = 60
 TERMINATION_GRACE_SEC = 5
 GROK_FAIL_OPEN_WARNING = sandbox_pid.FAIL_OPEN_WARNING
+SANDBOX_FILTER_PATH = 1
+SANDBOX_CHECK_NO_REPORT = 1 << 30
 
 _ARTIFACT_DIR_MODE = 0o700
 _ARTIFACT_FILE_MODE = 0o600
@@ -313,7 +315,7 @@ def _changed_files(raw: bytes) -> tuple[ChangedFile, ...]:
             if index >= len(records) or not records[index]:
                 raise _failure("ACP_SANDBOX_ERROR", "Git rename record is incomplete")
             try:
-                path = os.fsdecode(records[index])
+                os.fsdecode(records[index])
             except (UnicodeError, ValueError) as exc:
                 raise _failure("ACP_SANDBOX_ERROR", "Git rename path is invalid") from exc
             index += 1
@@ -352,7 +354,11 @@ def _platform_sandbox_check(pid: int, operation: str, path: str) -> int:
     if function is None:
         raise OSError("sandbox_check is unavailable")
     function.restype = ctypes.c_int
-    return int(function(int(pid), os.fsencode(operation), 0, os.fsencode(path)))
+    # Declare the fixed arguments and pass the variadic path as c_char_p;
+    # otherwise ctypes can pass the vararg with the wrong ABI on arm64.
+    function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    filter_type = SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT
+    return int(function(int(pid), os.fsencode(operation), filter_type, ctypes.c_char_p(os.fsencode(path))))
 
 
 def _spawn(
@@ -430,7 +436,7 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
         if cancellation is not None and bool(getattr(cancellation, "is_cancelled", lambda: False)()):
             raise _failure("GROK_CANCELLED", "run cancelled before launch")
         prompt_bytes = build_prompt(mode, parsed.prompt).encode("utf-8")
-        if len(prompt_bytes) > MAX_PROMPT_BYTES:
+        if len(prompt_bytes) > MAX_WRAPPED_PROMPT_BYTES:
             raise _failure("INVALID_INPUT", "generated prompt exceeds its byte bound")
         run_dir = create_run()
         artifacts = _artifact_paths(run_dir)

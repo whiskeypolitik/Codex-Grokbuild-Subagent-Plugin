@@ -137,7 +137,12 @@ def _run_call(state: _State, active: _ActiveCall, mode: str, arguments: Mapping[
         raw_result = result_payload("error", "ARTIFACT_ERROR", None, None)
     with state.lock:
         cancelled = active.token.is_cancelled()
-        payload = _safe_payload(raw_result, cancelled=cancelled)
+        runner_cancelled = (
+            isinstance(raw_result, Mapping)
+            and raw_result.get("outcome") == "error"
+            and raw_result.get("code") == "GROK_CANCELLED"
+        )
+        payload = _safe_payload(raw_result, cancelled=cancelled and not runner_cancelled)
         if state.active is active:
             state.active = None
     state.send(_response(active.request_id, _call_result(payload)))

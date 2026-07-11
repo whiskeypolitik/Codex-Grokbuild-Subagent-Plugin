@@ -10,6 +10,12 @@ from typing import Any, Literal
 
 MAX_ROOT_BYTES = 4_096
 MAX_PROMPT_BYTES = 65_536
+_REVIEW_INSTRUCTION = "Execution mode: review. Inspect only; do not modify the repository."
+_TASK_INSTRUCTION = "Execution mode: task. Make only the requested changes in this clean linked worktree."
+MAX_PROMPT_WRAPPER_BYTES = max(
+    len(_REVIEW_INSTRUCTION.encode("utf-8")), len(_TASK_INSTRUCTION.encode("utf-8"))
+) + 2
+MAX_WRAPPED_PROMPT_BYTES = MAX_PROMPT_BYTES + MAX_PROMPT_WRAPPER_BYTES
 MAX_FRAME_BYTES = 262_144
 MAX_TRANSCRIPT_BYTES = 1_048_576
 MAX_STDERR_BYTES = 262_144
@@ -293,9 +299,9 @@ def build_prompt(mode: str, user_prompt: str) -> str:
     """Add only the mode boundary; ACP carries the user prompt itself."""
 
     if mode == "review":
-        instruction = "Execution mode: review. Inspect only; do not modify the repository."
+        instruction = _REVIEW_INSTRUCTION
     elif mode == "task":
-        instruction = "Execution mode: task. Make only the requested changes in this clean linked worktree."
+        instruction = _TASK_INSTRUCTION
     else:
         raise _input_failure("mode must be review or task")
     _validate_text(user_prompt, name="prompt", max_bytes=MAX_PROMPT_BYTES, allow_newlines=True)
@@ -315,6 +321,8 @@ __all__ = [
     "MAX_FINAL_MESSAGE_CHARS",
     "MAX_FRAME_BYTES",
     "MAX_PROMPT_BYTES",
+    "MAX_PROMPT_WRAPPER_BYTES",
+    "MAX_WRAPPED_PROMPT_BYTES",
     "MAX_ROOT_BYTES",
     "MAX_STDERR_BYTES",
     "MAX_TRANSCRIPT_BYTES",

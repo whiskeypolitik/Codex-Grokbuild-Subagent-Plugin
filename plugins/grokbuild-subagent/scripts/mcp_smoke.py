@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -53,7 +55,17 @@ def _server_handshake() -> dict[str, object]:
     return {"tool_names": [tool["name"] for tool in tools], "responses": len(messages)}
 
 
-def _run_fake(mode: str, root: Path, home: Path, *, frames: Path, descendant: Path, probe: _Probe) -> dict[str, object]:
+def _run_fake(
+    mode: str,
+    root: Path,
+    home: Path,
+    *,
+    frames: Path,
+    descendant: Path,
+    probe: _Probe,
+    cancellation: runner.CancellationToken | None = None,
+    capture: dict[str, object] | None = None,
+) -> dict[str, object]:
     environment = {
         "HOME": os.fspath(home),
         "FAKE_ACP_MODE": mode,
@@ -62,8 +74,44 @@ def _run_fake(mode: str, root: Path, home: Path, *, frames: Path, descendant: Pa
         "FAKE_ACP_ENVIRONMENT": os.fspath(home / f"{mode}.env.json"),
     }
     fake_command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
-    with mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(runner, "ACP_COMMAND", fake_command), mock.patch.object(runner, "_new_probe", return_value=probe), mock.patch.dict(os.environ, environment, clear=False):
-        result = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."})
+    real_spawn = runner._spawn
+    real_transport = runner.acp.SubprocessTransport
+
+    def spawn(*args: object, **kwargs: object) -> object:
+        process = real_spawn(*args, **kwargs)
+        if capture is not None:
+            capture["process"] = process
+            try:
+                capture["process_group"] = os.getpgid(process.pid)
+            except OSError:
+                capture["process_group"] = process.pid
+        return process
+
+    def make_transport(process: object) -> object:
+        transport = real_transport(process)
+        if capture is not None:
+            capture["transport"] = transport
+        return transport
+
+    patches = [
+        mock.patch.object(runner, "GROK_BIN", Path(sys.executable)),
+        mock.patch.object(runner, "ACP_COMMAND", fake_command),
+        mock.patch.object(runner, "_new_probe", return_value=probe),
+        mock.patch.dict(os.environ, environment, clear=False),
+    ]
+    if capture is not None:
+        patches.extend(
+            [
+                mock.patch.object(runner, "_spawn", side_effect=spawn),
+                mock.patch.object(runner.acp, "SubprocessTransport", side_effect=make_transport),
+            ]
+        )
+    with patches[0], patches[1], patches[2], patches[3]:
+        if capture is None:
+            result = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."}, cancellation)
+        else:
+            with patches[4], patches[5]:
+                result = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."}, cancellation)
     observed = json.loads((home / f"{mode}.env.json").read_text(encoding="utf-8"))
     assert observed == {"GROKBUILD_SUBAGENT_CHILD": "1", "GROK_SANDBOX": "read-only"}
     return result
@@ -92,6 +140,30 @@ def _pid_dead(pid: int) -> bool:
     except (OSError, ProcessLookupError):
         return True
     return False
+
+
+def _cleanup_evidence(capture: dict[str, object], descendant: Path) -> dict[str, bool]:
+    process = capture.get("process")
+    transport = capture.get("transport")
+    streams = tuple(getattr(process, name, None) for name in ("stdin", "stdout", "stderr"))
+    pipes_closed = bool(streams) and all(getattr(stream, "closed", False) for stream in streams)
+    stderr_thread = getattr(transport, "_stderr_thread", None)
+    stderr_reader_joined = stderr_thread is not None and not stderr_thread.is_alive()
+    names = {thread.name for thread in threading.enumerate() if thread.is_alive()}
+    lifecycle_threads_gone = not any(
+        any(token in name.casefold() for token in ("acp", "watcher", "finalizer"))
+        for name in names
+    )
+    group = capture.get("process_group")
+    process_group_gone = not bool(group and runner.acp._group_alive(group))
+    descendant_gone = not descendant.exists() or _pid_dead(int(descendant.read_text(encoding="ascii")))
+    return {
+        "pipes_closed": pipes_closed,
+        "stderr_reader_joined": stderr_reader_joined,
+        "lifecycle_threads_gone": lifecycle_threads_gone,
+        "process_group_gone": process_group_gone,
+        "descendant_gone": descendant_gone,
+    }
 
 
 def main() -> None:
@@ -123,6 +195,40 @@ def main() -> None:
         assert descendant.exists() and _pid_dead(int(descendant.read_text(encoding="ascii")))
         _assert_wire_frames(frames)
 
+        bad_version = _run_fake(
+            "bad_version",
+            root,
+            home,
+            frames=home / "bad-version.ndjson",
+            descendant=home / "bad-version.pid",
+            probe=probe,
+        )
+        assert bad_version["outcome"] == "error" and bad_version["code"] == "ACP_PROTOCOL_ERROR"
+        bad_id = _run_fake(
+            "bad_id",
+            root,
+            home,
+            frames=home / "bad-id.ndjson",
+            descendant=home / "bad-id.pid",
+            probe=probe,
+        )
+        assert bad_id["outcome"] == "error" and bad_id["code"] == "ACP_PROTOCOL_ERROR"
+
+        cleanup_capture: dict[str, object] = {}
+        cleanup_descendant = home / "cleanup-descendant.pid"
+        cleanup = _run_fake(
+            "success",
+            root,
+            home,
+            frames=home / "cleanup.ndjson",
+            descendant=cleanup_descendant,
+            probe=probe,
+            capture=cleanup_capture,
+        )
+        assert cleanup["outcome"] == "ok"
+        cleanup_evidence = _cleanup_evidence(cleanup_capture, cleanup_descendant)
+        assert all(cleanup_evidence.values()), cleanup_evidence
+
         second = _run_fake("projection", root, home, frames=frames, descendant=home / "descendant2.pid", probe=probe)
         assert second["outcome"] == "ok"
         assert all(set(event) == {"kind", "status"} for event in second["result"]["event_summaries"])
@@ -135,13 +241,60 @@ def main() -> None:
         disconnect = _run_fake("disconnect", root, home, frames=home / "disconnect.ndjson", descendant=home / "disconnect.pid", probe=probe)
         assert disconnect["outcome"] == "error" and disconnect["code"] == "ACP_PROTOCOL_ERROR"
 
+        cancellation_token = runner.CancellationToken()
+        cancellation_holder: dict[str, object] = {}
+        cancellation_capture: dict[str, object] = {}
+        cancellation_frames = home / "cancelled.ndjson"
+        cancellation_descendant = home / "cancelled.pid"
+
+        def cancel_call() -> None:
+            cancellation_holder["result"] = _run_fake(
+                "timeout",
+                root,
+                home,
+                frames=cancellation_frames,
+                descendant=cancellation_descendant,
+                probe=probe,
+                cancellation=cancellation_token,
+                capture=cancellation_capture,
+            )
+
+        cancellation_thread = threading.Thread(target=cancel_call, name="smoke-cancel-call")
+        cancellation_thread.start()
+        deadline = time.monotonic() + 5.0
+        while (not cancellation_frames.exists() or len(cancellation_frames.read_bytes().splitlines()) < 3) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert cancellation_frames.exists()
+        cancellation_token.cancel()
+        cancellation_thread.join(10.0)
+        assert not cancellation_thread.is_alive()
+        cancelled = cancellation_holder["result"]
+        assert cancelled["outcome"] == "error" and cancelled["code"] == "GROK_CANCELLED"
+        cancelled_frames = [json.loads(line) for line in cancellation_frames.read_text(encoding="utf-8").splitlines()]
+        assert sum(frame.get("method") == "session/cancel" for frame in cancelled_frames) == 1
+        cancellation_evidence = _cleanup_evidence(cancellation_capture, cancellation_descendant)
+        assert all(cancellation_evidence.values()), cancellation_evidence
+
         timeout_command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
         timeout_environment = {"HOME": os.fspath(home), "FAKE_ACP_MODE": "timeout", "FAKE_ACP_FRAMES": os.fspath(home / "timeout.ndjson"), "FAKE_ACP_DESCENDANT_PID": os.fspath(home / "timeout.pid")}
         with mock.patch.object(runner, "ACP_COMMAND", timeout_command), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(runner, "_new_probe", return_value=probe), mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.5), mock.patch.object(runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.2), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", 0.3), mock.patch.dict(os.environ, timeout_environment, clear=False):
             timeout = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."})
         assert timeout["outcome"] == "error" and timeout["code"] == "GROK_TIMEOUT"
 
-        result = {"handshake": _server_handshake(), "acp": {"review_checks": len(probe.calls), "success": True, "permission": permission["code"], "disconnect": disconnect["code"], "timeout": timeout["code"]}}
+        result = {
+            "handshake": _server_handshake(),
+            "acp": {
+                "review_checks": len(probe.calls),
+                "success": True,
+                "permission": permission["code"],
+                "disconnect": disconnect["code"],
+                "timeout": timeout["code"],
+                "bad_version": bad_version["code"],
+                "bad_id": bad_id["code"],
+                "cancelled": cancelled["code"],
+                "cleanup": cleanup_evidence,
+            },
+        }
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     finally:
         shutil.rmtree(root, ignore_errors=True)

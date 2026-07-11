@@ -116,6 +116,107 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(contracts.BridgeFailure):
             contracts.result_payload("error", "ACP_PROTOCOL_ERROR", self.completion(), None)
 
+    # Restored baseline contract coverage, reconciled to ACP-only results.
+    def test_relative_root_is_accepted_before_filesystem_validation(self) -> None:
+        parsed = contracts.parse_tool_input({"root": "relative/repository", "prompt": "Inspect."})
+        self.assertEqual(parsed.root, "relative/repository")
+
+    def test_parse_tool_input_rejects_extra_keys_and_wrong_prompt_types(self) -> None:
+        for value in (
+            {"root": "/tmp", "prompt": "x", "extra": True},
+            {"root": "/tmp", "prompt": 3},
+            "not an object",
+        ):
+            with self.subTest(value=value), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.parse_tool_input(value)
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_parse_tool_input_rejects_empty_and_nul_fields(self) -> None:
+        for value in (
+            {"root": "", "prompt": "x"},
+            {"root": "/tmp", "prompt": ""},
+            {"root": "/tmp\x00", "prompt": "x"},
+            {"root": "/tmp", "prompt": "x\x00y"},
+        ):
+            with self.subTest(value=value), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.parse_tool_input(value)
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_result_payload_success_and_post_run_failure_are_json_safe(self) -> None:
+        success = contracts.result_payload("ok", None, self.completion(), self.artifacts())
+        failure = contracts.result_payload("error", "GROK_EXIT_ERROR", None, self.artifacts())
+        self.assertEqual(success["outcome"], "ok")
+        self.assertEqual(failure["code"], "GROK_EXIT_ERROR")
+        json.dumps(success)
+        json.dumps(failure)
+
+    def test_result_payload_rejects_invalid_outcome_and_missing_success_result(self) -> None:
+        for args in (
+            ("other", None, None, None),
+            ("ok", None, None, self.artifacts()),
+            ("ok", None, self.completion(), None),
+            ("error", None, None, None),
+        ):
+            with self.subTest(args=args), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.result_payload(*args)
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_pre_run_failure_cannot_expose_any_artifact_mapping(self) -> None:
+        for code in ("INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"):
+            with self.subTest(code=code), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.result_payload("error", code, None, self.artifacts())
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_result_payload_rejects_forged_completion_values(self) -> None:
+        invalid = (
+            contracts.ACPCompletion("end_turn", "x\x00", (), ()),
+            contracts.ACPCompletion("end_turn", "x", (contracts.EventSummary("bad", "unknown"),), ()),
+            contracts.ACPCompletion("end_turn", "x", (), (contracts.ChangedFile("x", "bad"),)),
+        )
+        for completion in invalid:
+            with self.subTest(completion=completion), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.result_payload("ok", None, completion, self.artifacts())
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_final_message_character_bound_is_enforced_after_utf8_validation(self) -> None:
+        for value in ("x\x00", "x" * (contracts.MAX_FINAL_MESSAGE_CHARS + 1)):
+            completion = contracts.ACPCompletion("end_turn", value, (), ())
+            with self.subTest(size=len(value)), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.result_payload("ok", None, completion, self.artifacts())
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_unhashable_failure_code_is_a_typed_input_error(self) -> None:
+        with self.assertRaises(contracts.BridgeFailure) as raised:
+            contracts.result_payload("error", [], None, None)
+        self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_artifact_mapping_rejects_non_string_and_unsafe_paths(self) -> None:
+        for value in ({"result": 12}, {"result": "relative/result.json"}, {"result": "/tmp/a/../b"}):
+            with self.subTest(value=value), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.result_payload("ok", None, self.completion(), value)
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_bridge_failure_rejects_unknown_codes_without_leaking_detail(self) -> None:
+        with self.assertRaises(ValueError):
+            contracts.BridgeFailure("NOT_A_FAILURE_CODE", "private detail")
+
+    def test_prompt_byte_bound_is_utf8_bytes_not_character_count(self) -> None:
+        prompt = "é" * (contracts.MAX_PROMPT_BYTES // 2 + 1)
+        with self.assertRaises(contracts.BridgeFailure) as raised:
+            contracts.parse_tool_input({"root": "/tmp", "prompt": prompt})
+        self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_changed_file_paths_reject_controls_and_invalid_utf8(self) -> None:
+        invalid = (
+            contracts.ChangedFile("target\x01.txt", "modified"),
+            contracts.ChangedFile("\ud800", "modified"),
+        )
+        for changed in invalid:
+            completion = contracts.ACPCompletion("end_turn", None, (), (changed,))
+            with self.subTest(path=repr(changed.path)), self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.result_payload("ok", None, completion, self.artifacts())
+            self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from .contracts import ACPTurn, EventSummary
+from .contracts import ACPTurn, EventSummary, MAX_WRAPPED_PROMPT_BYTES
 
 
 MAX_FRAME_BYTES = 262_144
@@ -931,7 +931,7 @@ class ACPClient:
             prompt_bytes = prompt.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ACPError("ACP_PROTOCOL_ERROR", "prompt is not valid UTF-8") from exc
-        if len(prompt_bytes) > MAX_PROMPT_BYTES:
+        if len(prompt_bytes) > MAX_WRAPPED_PROMPT_BYTES:
             raise ACPError("OUTPUT_OVERFLOW", "prompt exceeds its byte bound")
         with self._running_lock:
             if self._running:
@@ -1080,5 +1080,6 @@ __all__ = [
     "MAX_PROMPT_BYTES",
     "MAX_STDERR_BYTES",
     "MAX_TRANSCRIPT_BYTES",
+    "MAX_WRAPPED_PROMPT_BYTES",
     "SubprocessTransport",
 ]

@@ -149,6 +149,51 @@ class ServerTests(unittest.TestCase):
                 os.environ["GROKBUILD_SUBAGENT_CHILD"] = old
         self.assertEqual(output.getvalue(), "")
 
+    # Restored baseline server lifecycle coverage.
+    def test_stdin_eof_cancels_one_active_call_before_server_exit(self) -> None:
+        reaped = threading.Event()
+
+        def execute(*_: object) -> dict[str, object]:
+            reaped.set()
+            return contracts.result_payload("error", "GROK_CANCELLED", None, None)
+
+        messages = self.run_server(
+            transcript(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}},
+                }
+            ),
+            execute,
+        )
+        self.assertTrue(reaped.is_set())
+        self.assertEqual([message.get("id") for message in messages], [9])
+        self.assertEqual(messages[0]["result"]["structuredContent"]["code"], "GROK_CANCELLED")
+
+    def test_cancellation_preserves_safe_runner_artifacts(self) -> None:
+        artifacts = {"run_dir": "/private/tmp/fake-run", "result": "/private/tmp/fake-run/result.json"}
+
+        def execute(*_: object) -> dict[str, object]:
+            return contracts.result_payload("error", "GROK_CANCELLED", None, artifacts)
+
+        messages = self.run_server(
+            transcript(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "grok_review", "arguments": {"root": "/tmp", "prompt": "Inspect."}},
+                },
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+            ),
+            execute,
+        )
+        payload = messages[0]["result"]["structuredContent"]
+        self.assertEqual(payload["code"], "GROK_CANCELLED")
+        self.assertEqual(payload["artifacts"], artifacts)
+
 
 if __name__ == "__main__":
     unittest.main()

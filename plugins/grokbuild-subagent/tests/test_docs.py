@@ -53,6 +53,34 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(source.count("ACP_COMMAND"), 3)
         self.assertNotIn("subprocess.run", source)
 
+    def test_full_discovery_retains_gate1_baseline_and_gate2_coverage(self) -> None:
+        suite = unittest.defaultTestLoader.discover(start_dir="tests", pattern="test*.py")
+
+        def count(node: unittest.TestSuite | unittest.TestCase) -> int:
+            if isinstance(node, unittest.TestSuite):
+                return sum(count(child) for child in node)
+            return 1
+
+        count = count(suite)
+        self.assertGreaterEqual(count, 123)
+
+    def test_smoke_covers_protocol_cancellation_and_cleanup_matrix(self) -> None:
+        completed = subprocess.run(
+            ["/opt/homebrew/bin/python3", os.fspath(PLUGIN_ROOT / "scripts" / "mcp_smoke.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        evidence = json.loads(completed.stdout)
+        acp = evidence["acp"]
+        self.assertEqual(acp["bad_version"], "ACP_PROTOCOL_ERROR")
+        self.assertEqual(acp["bad_id"], "ACP_PROTOCOL_ERROR")
+        self.assertEqual(acp["cancelled"], "GROK_CANCELLED")
+        self.assertTrue(acp["cleanup"]["pipes_closed"])
+        self.assertTrue(acp["cleanup"]["stderr_reader_joined"])
+        self.assertTrue(acp["cleanup"]["process_group_gone"])
+
 
 if __name__ == "__main__":
     unittest.main()
