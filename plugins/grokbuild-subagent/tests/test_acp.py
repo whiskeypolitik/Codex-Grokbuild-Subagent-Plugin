@@ -362,6 +362,53 @@ class ACPClientTests(unittest.TestCase):
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertFalse(any(frame.get("method") == "session/cancel" for frame in transport.sent))
 
+    def test_cancellation_during_lifecycle_checkpoint_skips_prompt(self) -> None:
+        class LifecycleTransport(self.acp.ACPTransport):
+            def __init__(self) -> None:
+                self.sent: list[dict[str, object]] = []
+                self.responses: list[dict[str, object]] = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+        class Lifecycle:
+            def __init__(self) -> None:
+                self.client: Any | None = None
+
+            def after_spawn(self) -> None:
+                return None
+
+            def after_session_new(self) -> None:
+                assert self.client is not None
+                self.client.cancel()
+
+            def before_prompt(self) -> None:
+                return None
+
+        transport = LifecycleTransport()
+        lifecycle = Lifecycle()
+        client = self.acp.ACPClient(
+            transport=transport,
+            deadline=time.monotonic() + 5,
+            sandbox_lifecycle=lifecycle,
+        )
+        lifecycle.client = client
+        with self.assertRaises(self.acp.ACPError) as raised:
+            client.run("inspect target")
+        self.assertEqual(raised.exception.code, "GROK_CANCELLED")
+        self.assertEqual(
+            [frame.get("method") for frame in transport.sent],
+            ["initialize", "session/new", "session/cancel"],
+        )
+        self.assertFalse(any(frame.get("method") == "session/prompt" for frame in transport.sent))
+
     def test_permission_post_cancel_overflow_keeps_output_overflow_precedence(self) -> None:
         overflow_error = self.acp.ACPError("OUTPUT_OVERFLOW", "post-permission bounded stream overflow")
 

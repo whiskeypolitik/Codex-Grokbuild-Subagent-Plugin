@@ -453,6 +453,13 @@ class ACPClient:
                 code = "ACP_SANDBOX_ERROR"
             raise ACPError(code, "sandbox lifecycle checkpoint failed") from exc
 
+    def _raise_if_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+        with self._cancel_lock:
+            if self._terminal_winner == "cancel":
+                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+
     @staticmethod
     def _validate_frame(frame: Any) -> dict[str, object]:
         if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
@@ -596,6 +603,7 @@ class ACPClient:
             if self._cancel_event.is_set():
                 raise ACPError("GROK_CANCELLED", "ACP call cancelled")
             self._sandbox_checkpoint("after_spawn")
+            self._raise_if_cancelled()
             self._send({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -627,7 +635,9 @@ class ACPClient:
             if self._cancel_event.is_set():
                 raise ACPError("GROK_CANCELLED", "ACP call cancelled")
             self._sandbox_checkpoint("after_session_new")
+            self._raise_if_cancelled()
             self._sandbox_checkpoint("before_prompt")
+            self._raise_if_cancelled()
             self._send({
                 "jsonrpc": "2.0",
                 "id": 3,
