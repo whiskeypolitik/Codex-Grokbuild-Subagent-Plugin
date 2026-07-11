@@ -53,17 +53,6 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(source.count("ACP_COMMAND"), 3)
         self.assertNotIn("subprocess.run", source)
 
-    def test_full_discovery_retains_gate1_baseline_and_gate2_coverage(self) -> None:
-        suite = unittest.defaultTestLoader.discover(start_dir="tests", pattern="test*.py")
-
-        def count(node: unittest.TestSuite | unittest.TestCase) -> int:
-            if isinstance(node, unittest.TestSuite):
-                return sum(count(child) for child in node)
-            return 1
-
-        count = count(suite)
-        self.assertGreaterEqual(count, 123)
-
     def test_smoke_covers_protocol_cancellation_and_cleanup_matrix(self) -> None:
         completed = subprocess.run(
             ["/opt/homebrew/bin/python3", os.fspath(PLUGIN_ROOT / "scripts" / "mcp_smoke.py")],

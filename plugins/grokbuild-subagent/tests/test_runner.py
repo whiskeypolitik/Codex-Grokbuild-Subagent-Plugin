@@ -135,6 +135,35 @@ class RunnerTests(unittest.TestCase):
             runner.validate_linked_worktree(self.linked)
         self.assertEqual(raised.exception.code, "INVALID_WORKTREE")
 
+    def test_task_completion_projects_post_run_git_status(self) -> None:
+        real_spawn = runner._spawn
+        real_status = runner._status_bytes
+        status_roots: list[Path] = []
+
+        def spawn_and_change(*args: object, **kwargs: object) -> object:
+            process = real_spawn(*args, **kwargs)
+            (self.linked / "target.txt").write_text("after\n", encoding="utf-8")
+            (self.linked / "generated.txt").write_text("new\n", encoding="utf-8")
+            return process
+
+        def capture_status(root: Path) -> bytes:
+            status_roots.append(root)
+            return real_status(root)
+
+        with mock.patch.object(runner, "_spawn", side_effect=spawn_and_change), mock.patch.object(
+            runner, "_status_bytes", side_effect=capture_status
+        ):
+            result = self.run_fake(root=self.linked, tool_mode="task")
+        self.assertEqual(result["outcome"], "ok")
+        self.assertEqual(
+            sorted(result["result"]["changed_files"], key=lambda item: item["path"]),
+            [
+                {"path": "generated.txt", "kind": "untracked"},
+                {"path": "target.txt", "kind": "modified"},
+            ],
+        )
+        self.assertEqual(status_roots, [self.linked.resolve()])
+
     def test_changed_status_parser_returns_safe_kinds_and_rename_destination_only(self) -> None:
         # Git's real porcelain-v1 -z ordering is destination first, source second.
         raw = b" M target.txt\x00?? new.txt\x00R  new-name.txt\x00old-name.txt\x00D  gone.txt\x00"
