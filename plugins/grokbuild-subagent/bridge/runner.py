@@ -6,6 +6,7 @@ process.  MCP protocol handling belongs to the server task.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -286,22 +287,46 @@ def _is_cancelled(cancellation: Any) -> bool:
 def _signal_process_group(process_group: int, signum: int) -> None:
     try:
         os.killpg(int(process_group), signum)
-    except (OSError, ProcessLookupError):
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return
         try:
             os.kill(int(process_group), signum)
         except (OSError, ProcessLookupError):
             pass
 
 
-def _terminate_process(process: Any, *, budget_sec: float | None = None) -> None:
+def _process_group_alive(process_group: int) -> bool:
+    """Probe group liveness without relying on the leader's Popen state."""
+
+    try:
+        os.killpg(int(process_group), 0)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        # EPERM and other probe failures are conservatively treated as live;
+        # the caller owns this freshly-created process group.
+        return True
+    return True
+
+
+def _terminate_process(
+    process: Any,
+    *,
+    budget_sec: float | None = None,
+    process_group: int | None = None,
+) -> None:
     """Terminate the fresh process group, reap the leader, and return bounded."""
 
     budget = CLEANUP_RESERVE_SEC if budget_sec is None else max(0.0, float(budget_sec))
     started = time.monotonic()
-    try:
-        group = os.getpgid(int(process.pid))
-    except (OSError, TypeError, ValueError):
-        group = int(getattr(process, "pid", 0) or 0)
+    if process_group is None:
+        try:
+            group = os.getpgid(int(process.pid))
+        except (OSError, TypeError, ValueError):
+            group = int(getattr(process, "pid", 0) or 0)
+    else:
+        group = int(process_group)
     if group:
         _signal_process_group(group, signal.SIGTERM if budget > 0 else signal.SIGKILL)
     if budget <= 0:
@@ -313,7 +338,7 @@ def _terminate_process(process: Any, *, budget_sec: float | None = None) -> None
     grace = min(float(TERMINATION_GRACE_SEC), budget * 0.5)
     while process.poll() is None and time.monotonic() - started < grace:
         time.sleep(0.005)
-    if process.poll() is None and group:
+    if group and _process_group_alive(group):
         _signal_process_group(group, signal.SIGKILL)
     remaining = max(0.0, budget - (time.monotonic() - started))
     try:
@@ -485,15 +510,17 @@ def _run_child(
     except (OSError, subprocess.SubprocessError) as exc:
         raise _failure("GROK_EXEC_ERROR", "Grok child could not be launched") from exc
 
+    try:
+        process_group = os.getpgid(process.pid)
+    except OSError:
+        process_group = process.pid
+
     if isinstance(cancellation, CancellationToken):
-        cancellation.register(process)
+        cancellation.register_process_group(process_group)
     else:
         register = getattr(cancellation, "register_process_group", None)
         if callable(register):
-            try:
-                register(os.getpgid(process.pid))
-            except OSError:
-                register(process.pid)
+            register(process_group)
 
     stdout_data = bytearray()
     stderr_data = bytearray()
@@ -529,7 +556,7 @@ def _run_child(
             return
         termination_started = True
         remaining = max(0.0, cleanup_deadline - time.monotonic())
-        _terminate_process(process, budget_sec=remaining)
+        _terminate_process(process, budget_sec=remaining, process_group=process_group)
 
     try:
         while process.poll() is None:
@@ -544,7 +571,12 @@ def _run_child(
                 lifecycle_code = "GROK_TIMEOUT"
                 break
             time.sleep(0.005)
-        if process.poll() is None:
+        if lifecycle_code is None:
+            if _is_cancelled(cancellation):
+                lifecycle_code = "GROK_CANCELLED"
+            elif stdout_overflow.is_set() or stderr_overflow.is_set():
+                lifecycle_code = "GROK_REPORT_ERROR"
+        if lifecycle_code is not None:
             terminate_once()
         try:
             remaining = max(0.0, cleanup_deadline - time.monotonic())

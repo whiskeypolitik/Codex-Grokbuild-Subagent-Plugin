@@ -70,6 +70,25 @@ def main() -> int:
             _descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         sleep_seconds = float(os.environ.get("FAKE_GROK_SLEEP", "2"))
         time.sleep(sleep_seconds)
+    elif mode == "leader_exits":
+        child = os.environ.get("FAKE_GROK_CHILD_PID_FILE", "")
+        ready = os.environ.get("FAKE_GROK_DESCENDANT_READY_FILE", "")
+        _descendant = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "p=os.environ.get('FAKE_GROK_DESCENDANT_READY_FILE'); "
+                "open(p,'w').write('ready') if p else None; time.sleep(60)",
+            ]
+        )
+        if ready:
+            deadline = time.monotonic() + 2.0
+            while not Path(ready).exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+        if child:
+            Path(child).write_text(str(_descendant.pid), encoding="ascii")
+        time.sleep(float(os.environ.get("FAKE_GROK_SLEEP", "5")))
     elif mode == "post_exit_over":
         report = (
             "STATUS: DONE\n"

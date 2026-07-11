@@ -55,9 +55,12 @@ class RunnerRootTests(unittest.TestCase):
     def setUp(self) -> None:
         self._old_home = os.environ.get("HOME")
         self.test_home = Path(tempfile.mkdtemp(prefix="grokbuild-run-home-", dir="/private/tmp"))
+        self._cleanup_pids: set[int] = set()
         os.environ["HOME"] = str(self.test_home)
 
     def tearDown(self) -> None:
+        for pid in self._cleanup_pids:
+            self._kill_pid(pid)
         if self._old_home is None:
             os.environ.pop("HOME", None)
         else:
@@ -404,6 +407,66 @@ class RunnerRootTests(unittest.TestCase):
             "descendant_reaped=True"
         )
 
+    def test_cancellation_kills_group_descendant_when_leader_exits(self) -> None:
+        runner = self.require_runner()
+        token = runner.CancellationToken()
+        argv_file = self.test_home / "leader-exits-argv.json"
+        descendant_pid_file = self.test_home / "leader-exits-descendant.pid"
+        descendant_ready_file = self.test_home / "leader-exits-descendant.ready"
+        holder: dict[str, Any] = {}
+        captured: list[Any] = []
+        real_popen = runner.subprocess.Popen
+
+        def capture_popen(*args: Any, **kwargs: Any) -> Any:
+            process = real_popen(*args, **kwargs)
+            argv = args[0] if args else kwargs.get("args")
+            if argv and "--version" not in argv:
+                captured.append(process)
+            return process
+
+        def call() -> None:
+            holder["result"] = self.execute_fake(
+                "leader_exits",
+                extra_env={
+                    "FAKE_GROK_ARGV_FILE": str(argv_file),
+                    "FAKE_GROK_SLEEP": "5",
+                    "FAKE_GROK_CHILD_PID_FILE": str(descendant_pid_file),
+                    "FAKE_GROK_DESCENDANT_READY_FILE": str(descendant_ready_file),
+                },
+                cancellation=token,
+            )
+
+        thread = threading.Thread(target=call)
+        descendant_pid: int | None = None
+
+        try:
+            with mock.patch.object(runner.subprocess, "Popen", side_effect=capture_popen):
+                thread.start()
+                deadline = time.monotonic() + 2.0
+                while not descendant_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(descendant_pid_file.exists(), "leader-exit fake did not launch descendant")
+                descendant_pid = int(descendant_pid_file.read_text(encoding="ascii"))
+                self._cleanup_pids.add(descendant_pid)
+                token.cancel()
+                thread.join(2.0)
+            self.assertFalse(thread.is_alive(), "cancellation did not finish before cleanup reserve")
+            self.assert_error_code(holder["result"], "GROK_CANCELLED")
+            self.assertEqual(len(captured), 1)
+            self.assertIsNotNone(captured[0].poll())
+            self.assert_pid_reaped(descendant_pid)
+            print(
+                "leader-exit lifecycle evidence: "
+                f"child_pid={captured[0].pid} child_poll={captured[0].poll()} "
+                f"descendant_pid={descendant_pid} descendant_reaped=True"
+            )
+        finally:
+            if thread.is_alive():
+                if descendant_pid is not None:
+                    self._kill_pid(descendant_pid)
+                token.cancel()
+                thread.join(2.0)
+
     def test_client_disconnect_alias_cancels_and_reaps_fake_child(self) -> None:
         runner = self.require_runner()
         token = runner.CancellationToken()
@@ -513,6 +576,20 @@ class RunnerRootTests(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail(f"descendant pid {pid} was not dead after parent reaped it")
+
+    @staticmethod
+    def _kill_pid(pid: int) -> None:
+        try:
+            os.kill(pid, 9)
+        except (OSError, ProcessLookupError):
+            return
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except (OSError, ProcessLookupError):
+                return
+            time.sleep(0.01)
 
     def test_review_root_accepts_canonical_existing_directory(self) -> None:
         runner = self.require_runner()
