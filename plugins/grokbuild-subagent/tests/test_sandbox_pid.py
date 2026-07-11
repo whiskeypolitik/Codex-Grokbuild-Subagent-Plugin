@@ -7,7 +7,9 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -90,14 +92,65 @@ class SandboxPidTests(unittest.TestCase):
 
         probe = self.sandbox.SandboxProbe(
             sandbox_check=sandbox_check,
-            identity=lambda pid: (pid, "same-process"),
+            identity=lambda pid: (pid, os.getpgid(pid)),
         )
         root = self.repo.resolve()
         existing = (root / "a.txt").resolve()
-        for _ in range(3):
-            probe.check(os.getpid(), root, existing)
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        lifecycle = self.sandbox.SandboxLifecycle(
+            probe,
+            pid=process.pid,
+            root=root,
+            existing_file=existing,
+        )
+        acp = importlib.import_module("bridge.acp")
+
+        class Transport(acp.ACPTransport):
+            def __init__(self) -> None:
+                self.sent: list[dict[str, object]] = []
+                self.responses = iter(
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                        {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                        {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                    ]
+                )
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return next(self.responses)
+
+        try:
+            result = acp.ACPClient(
+                transport=Transport(),
+                process=process,
+                root=root,
+                sandbox_lifecycle=lifecycle,
+                deadline=time.monotonic() + 5,
+            ).run("inspect target")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(lifecycle.stage_history, ["after_spawn", "after_session_new", "before_prompt"])
+        self.assertEqual(lifecycle.checkpoints, 3)
+        with self.assertRaises(self.sandbox.SandboxError) as raised:
+            lifecycle.before_prompt()
+        self.assertEqual(raised.exception.code, "ACP_SANDBOX_ERROR")
         self.assertEqual(len(calls), 12)
-        self.assertEqual({call[0] for call in calls}, {os.getpid()})
+        self.assertEqual({call[0] for call in calls}, {process.pid})
         self.assertEqual(
             [operation for _, operation, _ in calls[:4]],
             ["file-read*", "file-read*", "file-write*", "file-write*"],

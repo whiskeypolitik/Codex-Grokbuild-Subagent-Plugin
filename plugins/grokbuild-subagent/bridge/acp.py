@@ -362,6 +362,7 @@ class ACPClient:
         host_deadline: float | None = None,
         cancellation: Any | None = None,
         stderr_path: Path | str | None = None,
+        sandbox_lifecycle: Any | None = None,
     ) -> None:
         self.transport = transport
         self.process = process or getattr(transport, "process", None)
@@ -373,6 +374,7 @@ class ACPClient:
         self._cancel_event = threading.Event()
         self._cancel_lock = threading.Lock()
         self._cancel_sent = False
+        self._terminal_winner: str | None = None
         self._session_id: str | None = None
         self._reverse_ids: set[Any] = set()
         self._policy_error = False
@@ -383,6 +385,7 @@ class ACPClient:
         self._running = False
         self._running_lock = threading.Lock()
         self._stderr_path = Path(stderr_path) if stderr_path is not None else None
+        self._sandbox_lifecycle = sandbox_lifecycle
         self._process_group: int | None = None
         if self.process is not None:
             try:
@@ -403,6 +406,11 @@ class ACPClient:
                 self._cancel_event.set()
 
     def cancel(self) -> None:
+        with self._cancel_lock:
+            if self._terminal_winner == "success":
+                return
+            if self._terminal_winner is None:
+                self._terminal_winner = "cancel"
         self._cancel_event.set()
         self._request_cancel()
 
@@ -413,7 +421,7 @@ class ACPClient:
 
     def _request_cancel(self) -> None:
         with self._cancel_lock:
-            if self._cancel_sent or self._session_id is None:
+            if self._terminal_winner == "success" or self._cancel_sent or self._session_id is None:
                 return
             self._cancel_sent = True
             session_id = self._session_id
@@ -421,6 +429,29 @@ class ACPClient:
             self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
         except ACPError:
             return
+
+    def _claim_terminal(self, winner: str) -> bool:
+        with self._cancel_lock:
+            if self._terminal_winner is None:
+                self._terminal_winner = winner
+                return True
+            return self._terminal_winner == winner
+
+    def _sandbox_checkpoint(self, stage: str) -> None:
+        if self._sandbox_lifecycle is None:
+            return
+        method = getattr(self._sandbox_lifecycle, stage, None)
+        if not callable(method):
+            raise ACPError("ACP_SANDBOX_ERROR", "sandbox lifecycle checkpoint is unavailable")
+        try:
+            method()
+        except ACPError:
+            raise
+        except Exception as exc:
+            code = getattr(exc, "code", "ACP_SANDBOX_ERROR")
+            if code not in _ERROR_CODES:
+                code = "ACP_SANDBOX_ERROR"
+            raise ACPError(code, "sandbox lifecycle checkpoint failed") from exc
 
     @staticmethod
     def _validate_frame(frame: Any) -> dict[str, object]:
@@ -564,6 +595,7 @@ class ACPClient:
         try:
             if self._cancel_event.is_set():
                 raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+            self._sandbox_checkpoint("after_spawn")
             self._send({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -594,25 +626,22 @@ class ACPClient:
             self._session_id = session_id
             if self._cancel_event.is_set():
                 raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+            self._sandbox_checkpoint("after_session_new")
+            self._sandbox_checkpoint("before_prompt")
             self._send({
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "session/prompt",
                 "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
             })
-            try:
-                response = self._receive_until_response(3)
-            except ACPError:
-                if self._policy_error:
-                    raise ACPError("ACP_POLICY_ERROR", "ACP permission request is not allowed")
-                raise
-            if self._cancel_event.is_set():
-                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
-            if self._policy_error:
-                raise ACPError("ACP_POLICY_ERROR", "ACP permission request is not allowed")
+            response = self._receive_until_response(3)
             stop_reason = response["result"].get("stopReason")
             if not isinstance(stop_reason, str) or not stop_reason:
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP stop reason is invalid")
+            if self._policy_error:
+                raise ACPError("ACP_POLICY_ERROR", "ACP permission request is not allowed")
+            if not self._claim_terminal("success"):
+                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
             success = True
             return ACPTurn(stop_reason, "".join(self._message_parts) or None, tuple(self._events))
         finally:

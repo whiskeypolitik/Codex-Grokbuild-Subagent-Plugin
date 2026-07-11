@@ -289,12 +289,56 @@ class SandboxProbe:
         self.checkpoints += 1
 
 
+class SandboxLifecycle:
+    """Bind the three review checks to the ACP exchange lifecycle."""
+
+    _STAGES = ("after_spawn", "after_session_new", "before_prompt")
+
+    def __init__(
+        self,
+        probe: SandboxProbe,
+        *,
+        pid: int,
+        root: Path | str,
+        existing_file: Path | str,
+    ) -> None:
+        if not callable(getattr(probe, "check", None)):
+            raise _error("ACP_SANDBOX_ERROR", "sandbox probe is invalid")
+        self._probe = probe
+        self._pid = pid
+        self._root = root
+        self._existing_file = existing_file
+        self._next_stage = 0
+        self.stage_history: list[str] = []
+
+    @property
+    def checkpoints(self) -> int:
+        return len(self.stage_history)
+
+    def _checkpoint(self, stage: str) -> None:
+        if self._next_stage >= len(self._STAGES) or self._STAGES[self._next_stage] != stage:
+            raise _error("ACP_SANDBOX_ERROR", "sandbox lifecycle checkpoint order is invalid")
+        self._probe.check(self._pid, self._root, self._existing_file)
+        self.stage_history.append(stage)
+        self._next_stage += 1
+
+    def after_spawn(self) -> None:
+        self._checkpoint("after_spawn")
+
+    def after_session_new(self) -> None:
+        self._checkpoint("after_session_new")
+
+    def before_prompt(self) -> None:
+        self._checkpoint("before_prompt")
+
+
 __all__ = [
     "FAIL_OPEN_WARNING",
     "GIT_TIMEOUT_SECONDS",
     "MAX_GIT_INVENTORY_BYTES",
     "MAX_GIT_STATUS_BYTES",
     "SandboxError",
+    "SandboxLifecycle",
     "SandboxProbe",
     "check_fail_open_warning",
     "git_inventory",

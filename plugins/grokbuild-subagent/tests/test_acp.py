@@ -330,6 +330,74 @@ class ACPClientTests(unittest.TestCase):
         self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
         self.assertEqual(artifact.parent.stat().st_mode & 0o777, 0o700)
 
+    def test_success_terminal_winner_blocks_callback_cancel_during_cleanup(self) -> None:
+        class RaceTransport(self.acp.ACPTransport):
+            def __init__(self, token: Any) -> None:
+                self.token = token
+                self.sent: list[dict[str, object]] = []
+                self.responses = iter(
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                        {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                        {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                    ]
+                )
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return next(self.responses)
+
+            def close(self) -> None:
+                self.token.cancel()
+
+        token = self.acp.CancellationToken()
+        transport = RaceTransport(token)
+        result = self.acp.ACPClient(
+            transport=transport,
+            cancellation=token,
+            deadline=time.monotonic() + 5,
+        ).run("inspect target")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertFalse(any(frame.get("method") == "session/cancel" for frame in transport.sent))
+
+    def test_permission_post_cancel_overflow_keeps_output_overflow_precedence(self) -> None:
+        overflow_error = self.acp.ACPError("OUTPUT_OVERFLOW", "post-permission bounded stream overflow")
+
+        class PermissionOverflowTransport(self.acp.ACPTransport):
+            def __init__(self) -> None:
+                self.sent: list[dict[str, object]] = []
+                self.responses: list[object] = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "permission-1",
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "session-1",
+                            "toolCall": {"toolCallId": "tool-1"},
+                            "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+                        },
+                    },
+                    overflow_error,
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                value = self.responses.pop(0)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+        transport = PermissionOverflowTransport()
+        with self.assertRaises(self.acp.ACPError) as raised:
+            self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 5).run("inspect target")
+        self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+
 
 if __name__ == "__main__":
     unittest.main()
