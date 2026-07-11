@@ -1,0 +1,688 @@
+"""Bounded ACP v1 stdio client used by the Gate 1 bridge.
+
+The module deliberately owns no production-selection logic.  It provides a
+small JSON-RPC client, a callback-only cancellation token, and deadline
+bounded process-group cleanup for the isolated bridge tests.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import select
+import signal
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO, Callable
+
+
+MAX_FRAME_BYTES = 262_144
+MAX_TRANSCRIPT_BYTES = 1_048_576
+MAX_STDERR_BYTES = 262_144
+MAX_PROMPT_BYTES = 65_536
+MAX_FINAL_MESSAGE_CHARS = 8_192
+MAX_EVENT_SUMMARIES = 128
+PROTOCOL_GRACE_SECONDS = 5.0
+TERM_GRACE_SECONDS = 5.0
+
+_STATUS_VALUES = frozenset({"pending", "in_progress", "completed", "failed"})
+_ERROR_CODES = frozenset(
+    {
+        "GROK_EXEC_ERROR",
+        "GROK_TIMEOUT",
+        "GROK_CANCELLED",
+        "GROK_EXIT_ERROR",
+        "ACP_PROTOCOL_ERROR",
+        "ACP_POLICY_ERROR",
+        "ACP_SANDBOX_ERROR",
+        "OUTPUT_OVERFLOW",
+    }
+)
+
+
+class ACPError(Exception):
+    """Typed failure safe for the runner to map to public contracts."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        if code not in _ERROR_CODES:
+            raise ValueError(f"unknown ACP error code: {code}")
+        self.code = code
+        self.message = message or code
+        super().__init__(self.message)
+
+
+@dataclass(frozen=True)
+class EventSummary:
+    kind: str
+    status: str
+
+
+@dataclass(frozen=True)
+class ACPTurn:
+    stop_reason: str
+    final_message: str | None
+    event_summaries: tuple[EventSummary, ...]
+
+
+class CancellationToken:
+    """Callback-only token; it never owns process or signal operations."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._callbacks: list[Callable[[], Any]] = []
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def add_callback(self, callback: Callable[[], Any]) -> None:
+        if not callable(callback):
+            raise TypeError("cancellation callback must be callable")
+        with self._lock:
+            if not self._event.is_set():
+                self._callbacks.append(callback)
+                return
+        try:
+            callback()
+        except Exception:
+            pass
+
+    register_callback = add_callback
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._event.set()
+            callbacks = tuple(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+
+class ACPTransport:
+    def send(self, message: dict[str, object]) -> None:
+        raise NotImplementedError
+
+    def receive(self, deadline: float) -> dict[str, object]:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return None
+
+
+def _is_request_id(value: Any) -> bool:
+    if value is None or isinstance(value, str):
+        return True
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return -(2**63) <= value <= 2**63 - 1
+
+
+def _same_id(left: Any, right: Any) -> bool:
+    return type(left) is type(right) and left == right
+
+
+def _remaining(deadline: float) -> float:
+    return max(0.0, float(deadline) - time.monotonic())
+
+
+def _kill_group(group: int | None, signum: int) -> None:
+    if group is None:
+        return
+    try:
+        os.killpg(int(group), signum)
+    except OSError as exc:
+        if exc.errno not in (errno.ESRCH, errno.EPERM):
+            return
+
+
+def _group_alive(group: int | None) -> bool:
+    if not group:
+        return False
+    try:
+        os.killpg(int(group), 0)
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+    return True
+
+
+class SubprocessTransport(ACPTransport):
+    """NDJSON transport with raw-fd bounded reads and concurrent stderr drain."""
+
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        max_frame_bytes: int = MAX_FRAME_BYTES,
+        max_transcript_bytes: int = MAX_TRANSCRIPT_BYTES,
+        max_stderr_bytes: int = MAX_STDERR_BYTES,
+    ) -> None:
+        self.process = process
+        self.max_frame_bytes = int(max_frame_bytes)
+        self.max_transcript_bytes = int(max_transcript_bytes)
+        self.max_stderr_bytes = int(max_stderr_bytes)
+        self._write_lock = threading.Lock()
+        self._record_lock = threading.Lock()
+        self._stdout_buffer = bytearray()
+        self._transcript = bytearray()
+        self._stderr = bytearray()
+        self._overflow = threading.Event()
+        self._closed = threading.Event()
+        self._cancel_event: threading.Event | None = None
+        self._stderr_done = threading.Event()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            name="acp-stderr-reader",
+            daemon=True,
+        )
+        self._stderr_thread.start()
+
+    @property
+    def transcript(self) -> bytes:
+        with self._record_lock:
+            return bytes(self._transcript)
+
+    @property
+    def stderr(self) -> bytes:
+        with self._record_lock:
+            return bytes(self._stderr)
+
+    @property
+    def overflowed(self) -> bool:
+        return self._overflow.is_set()
+
+    def bind_cancel_event(self, event: threading.Event) -> None:
+        self._cancel_event = event
+
+    def _record(self, raw: bytes) -> None:
+        with self._record_lock:
+            if len(self._transcript) + len(raw) > self.max_transcript_bytes:
+                self._overflow.set()
+                raise ACPError("OUTPUT_OVERFLOW", "ACP transcript exceeds its byte bound")
+            self._transcript.extend(raw)
+
+    def send(self, message: dict[str, object]) -> None:
+        if not isinstance(message, dict):
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP outgoing frame must be an object")
+        raw = (json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(raw) - 1 > self.max_frame_bytes:
+            raise ACPError("OUTPUT_OVERFLOW", "ACP outgoing frame exceeds its byte bound")
+        with self._write_lock:
+            if self._closed.is_set() or self.process.stdin is None:
+                raise ACPError("GROK_EXIT_ERROR", "ACP stdin is closed")
+            self._record(raw)
+            try:
+                self.process.stdin.write(raw)
+                self.process.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                raise ACPError("GROK_EXIT_ERROR", "ACP stdin write failed") from exc
+
+    def _read_fd(self, stream: BinaryIO, size: int) -> bytes:
+        try:
+            return os.read(stream.fileno(), size)
+        except (AttributeError, OSError, ValueError):
+            try:
+                return bytes(stream.read(size))
+            except (OSError, ValueError) as exc:
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP stream read failed") from exc
+
+    def _readline(self, deadline: float) -> bytes:
+        stream = self.process.stdout
+        if stream is None:
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP stdout is unavailable")
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+        while True:
+            if self._overflow.is_set():
+                raise ACPError("OUTPUT_OVERFLOW", "ACP bounded stream overflowed")
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+            newline = self._stdout_buffer.find(b"\n")
+            if newline >= 0:
+                if newline > self.max_frame_bytes:
+                    raise ACPError("OUTPUT_OVERFLOW", "ACP frame exceeds its byte bound")
+                raw = bytes(self._stdout_buffer[: newline + 1])
+                del self._stdout_buffer[: newline + 1]
+                return raw
+            if len(self._stdout_buffer) > self.max_frame_bytes:
+                raise ACPError("OUTPUT_OVERFLOW", "ACP frame exceeds its byte bound")
+            left = _remaining(deadline)
+            if left <= 0:
+                raise ACPError("GROK_TIMEOUT", "ACP frame deadline expired")
+            if fd is not None:
+                try:
+                    ready, _, _ = select.select([fd], [], [], min(left, 0.05))
+                except (OSError, ValueError) as exc:
+                    raise ACPError("ACP_PROTOCOL_ERROR", "ACP stdout became unreadable") from exc
+                if not ready:
+                    continue
+            chunk = self._read_fd(stream, 65_536)
+            if not chunk:
+                if self._stdout_buffer:
+                    raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame ended without LF")
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP peer disconnected")
+            newline = chunk.find(b"\n")
+            if newline >= 0:
+                if len(self._stdout_buffer) + newline > self.max_frame_bytes:
+                    raise ACPError("OUTPUT_OVERFLOW", "ACP frame exceeds its byte bound")
+                self._stdout_buffer.extend(chunk[: newline + 1])
+                self._stdout_buffer.extend(chunk[newline + 1 :])
+            else:
+                self._stdout_buffer.extend(chunk)
+                if len(self._stdout_buffer) > self.max_frame_bytes:
+                    raise ACPError("OUTPUT_OVERFLOW", "ACP frame exceeds its byte bound")
+
+    def receive(self, deadline: float) -> dict[str, object]:
+        raw = self._readline(deadline)
+        self._record(raw)
+        try:
+            value = json.loads(raw[:-1].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame is not valid JSON") from exc
+        if not isinstance(value, dict):
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame must be an object")
+        return value
+
+    def _drain_stderr(self) -> None:
+        stream = self.process.stderr
+        try:
+            if stream is None:
+                return
+            try:
+                fd = stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                fd = None
+            while not self._closed.is_set():
+                if fd is not None:
+                    try:
+                        ready, _, _ = select.select([fd], [], [], 0.05)
+                    except (OSError, ValueError):
+                        break
+                    if not ready:
+                        if self.process.poll() is not None:
+                            # A final read below drains any bytes already queued.
+                            pass
+                        else:
+                            continue
+                try:
+                    chunk = os.read(fd, 65_536) if fd is not None else bytes(stream.read(65_536))
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                with self._record_lock:
+                    if len(self._stderr) + len(chunk) > self.max_stderr_bytes:
+                        self._stderr.extend(chunk[: self.max_stderr_bytes + 1 - len(self._stderr)])
+                        self._overflow.set()
+                        break
+                    self._stderr.extend(chunk)
+        finally:
+            self._stderr_done.set()
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+
+    def join(self, timeout: float) -> None:
+        self._stderr_thread.join(timeout=max(0.0, timeout))
+
+
+class ACPClient:
+    """One initialize/session/new/session/prompt exchange."""
+
+    def __init__(
+        self,
+        *,
+        transport: ACPTransport,
+        process: subprocess.Popen[bytes] | None = None,
+        root: str = "/fixture/repo",
+        deadline: float | None = None,
+        host_deadline: float | None = None,
+        cancellation: Any | None = None,
+        stderr_path: Path | str | None = None,
+    ) -> None:
+        self.transport = transport
+        self.process = process or getattr(transport, "process", None)
+        self.root = str(root)
+        self.deadline = float(
+            host_deadline if host_deadline is not None else (deadline if deadline is not None else time.monotonic() + 300.0)
+        )
+        self.prompt_deadline = float(deadline if deadline is not None else self.deadline)
+        self._cancel_event = threading.Event()
+        self._cancel_lock = threading.Lock()
+        self._cancel_sent = False
+        self._session_id: str | None = None
+        self._reverse_ids: set[Any] = set()
+        self._policy_error = False
+        self._policy_deadline: float | None = None
+        self._events: list[EventSummary] = []
+        self._message_parts: list[str] = []
+        self._message_chars = 0
+        self._running = False
+        self._running_lock = threading.Lock()
+        self._stderr_path = Path(stderr_path) if stderr_path is not None else None
+        self._process_group: int | None = None
+        if self.process is not None:
+            try:
+                self._process_group = os.getpgid(int(self.process.pid))
+            except (OSError, TypeError, ValueError):
+                self._process_group = getattr(self.process, "pid", None)
+        bind = getattr(self.transport, "bind_cancel_event", None)
+        if callable(bind):
+            bind(self._cancel_event)
+        if cancellation is not None:
+            callback = getattr(cancellation, "add_callback", None) or getattr(cancellation, "register_callback", None)
+            if callable(callback):
+                callback(self.cancel)
+            already = getattr(cancellation, "cancelled", False)
+            if callable(already):
+                already = already()
+            if already or bool(getattr(cancellation, "is_cancelled", lambda: False)()):
+                self._cancel_event.set()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        self._request_cancel()
+
+    def _send(self, message: dict[str, object]) -> None:
+        if message.get("jsonrpc") != "2.0":
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP outgoing frame missing JSON-RPC version")
+        self.transport.send(message)
+
+    def _request_cancel(self) -> None:
+        with self._cancel_lock:
+            if self._cancel_sent or self._session_id is None:
+                return
+            self._cancel_sent = True
+            session_id = self._session_id
+        try:
+            self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
+        except ACPError:
+            return
+
+    @staticmethod
+    def _validate_frame(frame: Any) -> dict[str, object]:
+        if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame is not JSON-RPC 2.0")
+        if "id" in frame and not _is_request_id(frame["id"]):
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP request ID is invalid")
+        return frame
+
+    def _receive_until_response(self, expected_id: Any) -> dict[str, object]:
+        while True:
+            deadline = self._policy_deadline if self._policy_deadline is not None else self.prompt_deadline
+            frame = self._validate_frame(self.transport.receive(deadline))
+            if "method" in frame:
+                self._handle_message(frame)
+                continue
+            if "id" not in frame or not _same_id(frame["id"], expected_id):
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP response ID does not echo request ID")
+            if "error" in frame or not isinstance(frame.get("result"), dict):
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP response result is invalid")
+            return frame
+
+    def _handle_message(self, frame: dict[str, object]) -> None:
+        method = frame.get("method")
+        if not isinstance(method, str):
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP method is invalid")
+        if "id" in frame:
+            request_id = frame["id"]
+            if request_id in self._reverse_ids:
+                raise ACPError("ACP_PROTOCOL_ERROR", "duplicate reverse request ID")
+            self._reverse_ids.add(request_id)
+            if method == "session/request_permission":
+                params = frame.get("params")
+                if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
+                    raise ACPError("ACP_PROTOCOL_ERROR", "permission request session is invalid")
+                self._request_cancel()
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"outcome": {"outcome": "cancelled"}},
+                })
+                self._policy_error = True
+                self._policy_deadline = min(
+                    self.prompt_deadline,
+                    time.monotonic() + PROTOCOL_GRACE_SECONDS,
+                )
+                return
+            self._send({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "Unsupported ACP request"},
+            })
+            raise ACPError("ACP_PROTOCOL_ERROR", "unknown ACP reverse request")
+        if method == "session/update":
+            self._project_update(frame.get("params"))
+        # Unknown extension notifications are bounded privately and ignored.
+
+    def _project_update(self, params: Any) -> None:
+        if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
+            raise ACPError("ACP_PROTOCOL_ERROR", "session/update session is invalid")
+        update = params.get("update")
+        if not isinstance(update, dict) or not isinstance(update.get("sessionUpdate"), str):
+            raise ACPError("ACP_PROTOCOL_ERROR", "session/update payload is invalid")
+        discriminator = update["sessionUpdate"]
+        if discriminator == "agent_message_chunk":
+            self._add_event("agent_message", "unknown")
+            for text in self._text_values(update.get("content")):
+                self._message_chars += len(text)
+                if self._message_chars > MAX_FINAL_MESSAGE_CHARS:
+                    raise ACPError("OUTPUT_OVERFLOW", "final message exceeds its character bound")
+                self._message_parts.append(text)
+        elif discriminator == "plan":
+            self._add_event("plan", "unknown")
+        elif discriminator in {"tool_call", "tool_call_update"}:
+            status: Any = update.get("status")
+            if status is None:
+                nested = update.get("toolCall") if discriminator == "tool_call" else update.get("toolCallUpdate")
+                if isinstance(nested, dict):
+                    status = nested.get("status")
+            if status is None:
+                status = "unknown"
+            if status != "unknown" and status not in _STATUS_VALUES:
+                raise ACPError("ACP_PROTOCOL_ERROR", "tool status is invalid")
+            self._add_event("tool_call" if discriminator == "tool_call" else "tool_update", status)
+        # Unknown discriminators are ACP extension notifications and are ignored.
+
+    @staticmethod
+    def _text_values(content: Any) -> tuple[str, ...]:
+        blocks = [content] if isinstance(content, dict) else content if isinstance(content, list) else None
+        if blocks is None:
+            raise ACPError("ACP_PROTOCOL_ERROR", "message content is invalid")
+        values: list[str] = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise ACPError("ACP_PROTOCOL_ERROR", "message content block is invalid")
+            if block.get("type") != "text":
+                continue
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise ACPError("ACP_PROTOCOL_ERROR", "text content is invalid")
+            values.append(text)
+        return tuple(values)
+
+    def _add_event(self, kind: str, status: str) -> None:
+        if len(self._events) >= MAX_EVENT_SUMMARIES:
+            raise ACPError("OUTPUT_OVERFLOW", "event summary projection exceeds its bound")
+        self._events.append(EventSummary(kind, status))
+
+    def run(self, prompt: str) -> ACPTurn:
+        if not isinstance(prompt, str) or not prompt or "\x00" in prompt:
+            raise ACPError("ACP_PROTOCOL_ERROR", "prompt is invalid")
+        try:
+            prompt_bytes = prompt.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ACPError("ACP_PROTOCOL_ERROR", "prompt is not valid UTF-8") from exc
+        if len(prompt_bytes) > MAX_PROMPT_BYTES:
+            raise ACPError("OUTPUT_OVERFLOW", "prompt exceeds its byte bound")
+        with self._running_lock:
+            if self._running:
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP client is already running")
+            self._running = True
+        success = False
+        try:
+            if self._cancel_event.is_set():
+                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+            self._send({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": False, "writeTextFile": False},
+                        "terminal": False,
+                    },
+                    "clientInfo": {"name": "grokbuild-subagent", "version": "0.1.0"},
+                },
+            })
+            initialize = self._receive_until_response(1)["result"]
+            version = initialize.get("protocolVersion")
+            if isinstance(version, bool) or version != 1:
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP protocol version is not 1")
+            self._send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"cwd": self.root, "additionalDirectories": [], "mcpServers": []},
+            })
+            session_result = self._receive_until_response(2)["result"]
+            session_id = session_result.get("sessionId")
+            if not isinstance(session_id, str) or not session_id:
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP session ID is invalid")
+            self._session_id = session_id
+            if self._cancel_event.is_set():
+                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+            self._send({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
+            })
+            try:
+                response = self._receive_until_response(3)
+            except ACPError:
+                if self._policy_error:
+                    raise ACPError("ACP_POLICY_ERROR", "ACP permission request is not allowed")
+                raise
+            if self._cancel_event.is_set():
+                raise ACPError("GROK_CANCELLED", "ACP call cancelled")
+            if self._policy_error:
+                raise ACPError("ACP_POLICY_ERROR", "ACP permission request is not allowed")
+            stop_reason = response["result"].get("stopReason")
+            if not isinstance(stop_reason, str) or not stop_reason:
+                raise ACPError("ACP_PROTOCOL_ERROR", "ACP stop reason is invalid")
+            success = True
+            return ACPTurn(stop_reason, "".join(self._message_parts) or None, tuple(self._events))
+        finally:
+            self._cleanup(success)
+            with self._running_lock:
+                self._running = False
+
+    def _cleanup(self, success: bool) -> None:
+        has_session = not success and self._session_id is not None
+        if has_session:
+            self._request_cancel()
+        process = self.process
+        if process is None:
+            try:
+                self.transport.close()
+            finally:
+                join = getattr(self.transport, "join", None)
+                if callable(join):
+                    join(_remaining(self.deadline))
+            return
+        # A failed exchange gets one bounded protocol-grace window while the
+        # peer can consume session/cancel and finish its own response. Keep
+        # stdin open for that window so the peer observes cancellation.
+        if has_session:
+            # Keep a small slice of the original host deadline for TERM/KILL
+            # after protocol grace.  The normal 300-second host window still
+            # receives the full five-second protocol grace.
+            remaining = _remaining(self.deadline)
+            grace_seconds = min(
+                PROTOCOL_GRACE_SECONDS,
+                max(0.25, remaining - TERM_GRACE_SECONDS),
+            )
+            grace_until = min(self.deadline, time.monotonic() + grace_seconds)
+            while process.poll() is None and time.monotonic() < grace_until:
+                time.sleep(min(0.01, _remaining(grace_until)))
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        if success:
+            # A normal peer should exit after stdin closes. Give it a short
+            # bounded opportunity before terminating any still-open child
+            # descendant in the process group.
+            success_until = min(self.deadline, time.monotonic() + 0.25)
+            while process.poll() is None and time.monotonic() < success_until:
+                time.sleep(min(0.01, _remaining(success_until)))
+        if process.poll() is None or _group_alive(self._process_group):
+            _kill_group(self._process_group, signal.SIGTERM)
+            term_until = min(self.deadline, time.monotonic() + TERM_GRACE_SECONDS)
+            while time.monotonic() < term_until and (process.poll() is None or _group_alive(self._process_group)):
+                time.sleep(min(0.01, _remaining(term_until)))
+        if process.poll() is None or _group_alive(self._process_group):
+            _kill_group(self._process_group, signal.SIGKILL)
+        try:
+            left = _remaining(self.deadline)
+            if left > 0:
+                process.wait(timeout=left)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            self.transport.close()
+        except Exception:
+            pass
+        join = getattr(self.transport, "join", None)
+        if callable(join):
+            join(_remaining(self.deadline))
+        if self._stderr_path is not None:
+            try:
+                self._stderr_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self._stderr_path.parent.chmod(0o700)
+                self._stderr_path.write_bytes(getattr(self.transport, "stderr", b"")[:MAX_STDERR_BYTES])
+                self._stderr_path.chmod(0o600)
+            except OSError:
+                pass
+
+
+__all__ = [
+    "ACPClient",
+    "ACPError",
+    "ACPTransport",
+    "ACPTurn",
+    "CancellationToken",
+    "EventSummary",
+    "MAX_EVENT_SUMMARIES",
+    "MAX_FINAL_MESSAGE_CHARS",
+    "MAX_FRAME_BYTES",
+    "MAX_PROMPT_BYTES",
+    "MAX_STDERR_BYTES",
+    "MAX_TRANSCRIPT_BYTES",
+    "SubprocessTransport",
+]

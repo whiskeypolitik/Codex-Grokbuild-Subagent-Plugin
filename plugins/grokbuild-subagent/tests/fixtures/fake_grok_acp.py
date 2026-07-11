@@ -1,0 +1,201 @@
+#!/opt/homebrew/bin/python3
+"""Small deterministic ACP v1 peer used only by Gate 1 tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+MODE = os.environ.get("FAKE_ACP_MODE", "success")
+FRAMES = Path(os.environ.get("FAKE_ACP_FRAMES", "/private/tmp/fake-acp-frames.ndjson"))
+DESCENDANT = Path(os.environ.get("FAKE_ACP_DESCENDANT_PID", "/private/tmp/fake-acp-descendant.pid"))
+SESSION_ID = "runtime-session" if MODE == "non_default" else "session-1"
+
+
+def send(frame: dict[str, object]) -> None:
+    raw = json.dumps(frame, separators=(",", ":"), ensure_ascii=True)
+    sys.stdout.write(raw + "\n")
+    sys.stdout.flush()
+
+
+def read() -> dict[str, object] | None:
+    line = sys.stdin.buffer.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+
+def record(frame: dict[str, object]) -> None:
+    FRAMES.parent.mkdir(parents=True, exist_ok=True)
+    with FRAMES.open("a", encoding="utf-8") as handle:
+        json.dump(frame, handle, separators=(",", ":"), ensure_ascii=True)
+        handle.write("\n")
+
+
+def main() -> int:
+    initialize = read()
+    if initialize is None:
+        return 0
+    record(initialize)
+    if MODE == "oversized_frame":
+        sys.stdout.write("x" * 262145 + "\n")
+        sys.stdout.flush()
+        time.sleep(5)
+        return 0
+    if MODE == "stderr_over":
+        sys.stderr.write("e" * 262145)
+        sys.stderr.flush()
+        time.sleep(5)
+        return 0
+    if MODE == "bad_id":
+        send({"jsonrpc": "2.0", "id": 99, "result": {"protocolVersion": 1}})
+    elif MODE == "bad_version":
+        send({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 2}})
+    else:
+        send({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}})
+    session_new = read()
+    if session_new is None:
+        return 0
+    record(session_new)
+    send({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": SESSION_ID}})
+    prompt = read()
+    if prompt is None:
+        return 0
+    record(prompt)
+    if MODE in {"disconnect", "eof"}:
+        return 0
+    if MODE == "timeout":
+        cancellation = read()
+        if cancellation is not None:
+            record(cancellation)
+        time.sleep(60)
+        return 0
+    if MODE in {"permission", "permission_null"}:
+        permission_id: int | str | None = None if MODE == "permission_null" else "permission-1"
+        send({
+            "jsonrpc": "2.0",
+            "id": permission_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": SESSION_ID,
+                "toolCall": {"toolCallId": "tool-1"},
+                "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+            },
+        })
+        while True:
+            frame = read()
+            if frame is None:
+                return 0
+            record(frame)
+            if frame.get("method") == "session/cancel":
+                response = {"jsonrpc": "2.0", "id": permission_id, "result": {"outcome": {"outcome": "cancelled"}}}
+                record(response)
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": SESSION_ID,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "post-cancel"}},
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}})
+                return 0
+    if MODE == "unknown_request":
+        send({"jsonrpc": "2.0", "id": "reverse-1", "method": "session/unknown", "params": {}})
+        response = read()
+        if response is not None:
+            record(response)
+        time.sleep(5)
+        return 0
+    if MODE == "projection":
+        send({
+            "jsonrpc": "2.0",
+            "method": "extension/notice",
+            "params": {"ignored": "private"},
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {"sessionUpdate": "plan", "entries": [{"title": "private"}]},
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallUpdate": {"status": "failed"}},
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": [
+                    {"type": "image", "data": "private"},
+                    {"type": "text", "text": "safe"},
+                ]},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+        sys.stdin.buffer.read()
+        return 0
+    if MODE == "invalid_tool_status":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {"sessionUpdate": "tool_call", "status": "not-official"},
+            },
+        })
+        return 0
+    if MODE == "bad_bool_id":
+        send({"jsonrpc": "2.0", "id": True, "result": {"stopReason": "end_turn"}})
+        return 0
+    if MODE == "bad_fractional_id":
+        send({"jsonrpc": "2.0", "id": 3.5, "result": {"stopReason": "end_turn"}})
+        return 0
+    if MODE == "bad_large_id":
+        send({"jsonrpc": "2.0", "id": 2**63, "result": {"stopReason": "end_turn"}})
+        return 0
+    try:
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        DESCENDANT.write_text(str(child.pid), encoding="utf-8")
+    except OSError:
+        child = None
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": SESSION_ID,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "done"},
+            },
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": SESSION_ID,
+            "update": {"sessionUpdate": "tool_call", "status": "completed"},
+        },
+    })
+    send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+    # Keep both pipes open until the client closes stdin, exercising cleanup.
+    sys.stdin.buffer.read()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
