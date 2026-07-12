@@ -369,7 +369,7 @@ atomic cutover only after both searches and all tests pass.
 
 ## Gate 3 — packaging portability and optional native acceptance
 
-Gate 3 changes no product code. Its required portability/public-readiness input is the revision-bound Task 6 evidence report at `$HOME/Library/Application Support/grokbuild-subagent/runs/public-readiness-$EVIDENCE_SHA.md` from [`docs/superpowers/plans/2026-07-12-public-release-readiness.md`](2026-07-12-public-release-readiness.md), whose [Task 6 Step 5](2026-07-12-public-release-readiness.md#task-6-run-focused-readiness-verification-and-record-private-evidence) is the authoritative fresh-clone and conditional temporary `HOME`/`CODEX_HOME` source/cache identity proof. Gate 3 itself runs only the focused offline checks below against the current checkout; it does not repeat or claim to perform that proof. Do not run live Grok by default.
+Gate 3 changes no product code. Its required portability/public-readiness input is the revision-bound Task 6 evidence report at `$HOME/Library/Application Support/grokbuild-subagent/runs/public-readiness-$EVIDENCE_SHA.md` from [`docs/superpowers/plans/2026-07-12-public-release-readiness.md`](2026-07-12-public-release-readiness.md), whose [Task 6 Step 5](2026-07-12-public-release-readiness.md#task-6-run-focused-readiness-verification-and-record-private-evidence) is the authoritative fresh-clone and conditional temporary `HOME`/`CODEX_HOME` source/cache identity proof. Bind `$EVIDENCE_SHA` to the current `git rev-parse --verify HEAD^{commit}`: the filename and embedded `evidence_sha` must match that HEAD, the report must contain `status: READY`, and its mode must be `0600`; otherwise Gate 3 is not ready. Gate 3 itself runs only the focused offline checks below against the current checkout; it does not repeat or claim to perform that proof. Do not run live Grok by default.
 
 ```text
 cd plugins/grokbuild-subagent
@@ -380,6 +380,12 @@ python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
 git status --short --branch
 ```
+
+Gate 3 passes only when the bound evidence report is accepted and every
+focused command above succeeds. If `tests.test_runner` reports
+`sandbox_apply: Operation not permitted` under a restricted nested sandbox,
+classify that result as environmental `BLOCKED`; an unrestricted macOS host or
+CI is authoritative.
 
 The earlier ACP Gate 3 live review/task exercise remains ACP-cutover evidence, not a public-readiness gate. The independent implementation reviewer must use the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; only `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope may produce `NATIVE_DECISION: ALLOWED`. A portability-only diff produces `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields produce `NATIVE_DECISION: BLOCKED`.
 

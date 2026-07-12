@@ -142,7 +142,11 @@ Transport requirements:
   response or the clipped protocol grace, returns public `ACP_POLICY_ERROR`,
   and cleans up. It never creates another approval. Unknown reverse requests
   receive one JSON-RPC error response with the echoed ID and then
-  `ACP_PROTOCOL_ERROR`.
+  `ACP_PROTOCOL_ERROR`. The implementation at commit `d944959` also requires
+  a nonempty `sessionId` equal to the established active session and accepts
+  `session/request_permission` only while the prompt is in flight; pre-session
+  or null-session requests are `ACP_PROTOCOL_ERROR` and never proceed to a
+  `session/prompt` or cancellation response.
 - InitializeResponse extension data, including any _meta value, is bounded,
   private, and ignored. No _meta.mcpServers schema or name is a dependency.
 - `session/update` projects only these safe mappings: `agent_message_chunk`
@@ -253,12 +257,13 @@ bounded guard rather than an absolute no-secrets guarantee.
 
 ## Recursion guard
 
-bridge.server checks GROKBUILD_SUBAGENT_CHILD before reading stdin or serving
-initialize, tools/list, or tools/call. When present it writes the fixed
-ACP_POLICY_ERROR message to stderr, writes no JSON to stdout, and exits 78.
-This inherited marker is the only recursion proof. It works for alternate
-self-server names and does not filter unrelated MCP servers or depend on
-Grok metadata.
+bridge.server checks for a nonempty `GROKBUILD_SUBAGENT_CHILD` value before
+reading stdin or serving initialize, tools/list, or tools/call. When the marker
+is nonempty it writes the fixed ACP_POLICY_ERROR message to stderr, writes no
+JSON to stdout, and exits 78; an unset or empty value does not trigger the
+guard. This inherited marker is the only recursion proof. It works for
+alternate self-server names and does not filter unrelated MCP servers or
+depend on Grok metadata.
 
 ## Acceptance boundary
 
