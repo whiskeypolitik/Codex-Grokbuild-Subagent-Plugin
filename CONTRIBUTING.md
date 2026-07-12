@@ -19,6 +19,8 @@ python3 scripts/mcp_smoke.py
 git diff --check
 ```
 
+`tests.test_runner` includes a real `sandbox-exec` probe. It may fail with `sandbox_apply: Operation not permitted` in nested or restricted macOS sandboxes; an unrestricted macOS host or CI run is authoritative.
+
 Focused local checks must not invoke live Grok or require credentials.
 
 ## Security invariants
