@@ -236,6 +236,65 @@ class ACPClientTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
             self.assert_process_stopped(process)
 
+    def test_permission_before_active_prompt_is_protocol_error_without_answer_or_prompt(self) -> None:
+        permission = {
+            "jsonrpc": "2.0",
+            "id": "permission-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": None,
+                "toolCall": {"toolCallId": "tool-1"},
+                "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+            },
+        }
+
+        class SequenceTransport(self.acp.ACPTransport):
+            def __init__(self, responses: list[dict[str, object]]) -> None:
+                self.responses = list(responses)
+                self.sent: list[dict[str, object]] = []
+                self.closed = False
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+            def close(self) -> None:
+                self.closed = True
+
+        cases = {
+            "before_initialize": [
+                permission,
+                {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+            ],
+            "before_session_new": [
+                {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                permission,
+                {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+            ],
+        }
+        for phase, responses in cases.items():
+            with self.subTest(phase=phase):
+                transport = SequenceTransport(responses)
+                client = self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 1)
+                with self.assertRaises(self.acp.ACPError) as raised:
+                    client.run("inspect target")
+                self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+                self.assertFalse(
+                    any(frame.get("id") == "permission-1" and "result" in frame for frame in transport.sent)
+                )
+                self.assertFalse(any(frame.get("method") == "session/prompt" for frame in transport.sent))
+                if phase == "before_initialize":
+                    self.assertFalse(any(frame.get("method") == "session/new" for frame in transport.sent))
+                else:
+                    self.assertEqual(sum(frame.get("method") == "session/new" for frame in transport.sent), 1)
+                self.assertTrue(transport.closed)
+                self.assertFalse(client._running)
+
     def test_invalid_session_update_discriminator_is_protocol_error(self) -> None:
         process, transport = self.spawn("invalid_discriminator")
         with self.assertRaises(self.acp.ACPError) as raised:

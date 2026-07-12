@@ -392,6 +392,7 @@ class ACPClient:
         self._cancel_sent = False
         self._terminal_winner: str | None = None
         self._prompt_send_active = False
+        self._prompt_in_flight = False
         self._session_id: str | None = None
         self._reverse_ids: set[Any] = set()
         self._extension_response_ids: set[str] = set()
@@ -811,7 +812,13 @@ class ACPClient:
             cls._validate_meta(location)
 
     def _validate_permission_request(self, params: Any) -> None:
-        if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
+        if (
+            not isinstance(params, dict)
+            or not isinstance(self._session_id, str)
+            or not self._session_id
+            or params.get("sessionId") != self._session_id
+            or not self._prompt_in_flight
+        ):
             raise ACPError("ACP_PROTOCOL_ERROR", "permission request session is invalid")
         tool_call = params.get("toolCall")
         self._validate_tool_call(tool_call, update=True)
@@ -1000,7 +1007,11 @@ class ACPClient:
             self._sandbox_checkpoint("before_prompt")
             self._raise_if_cancelled()
             self._send_prompt(session_id, prompt)
-            response = self._receive_until_response(3)
+            self._prompt_in_flight = True
+            try:
+                response = self._receive_until_response(3)
+            finally:
+                self._prompt_in_flight = False
             stop_reason = response["result"].get("stopReason")
             if not isinstance(stop_reason, str) or stop_reason not in _STOP_REASON_VALUES:
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP stop reason is invalid")
