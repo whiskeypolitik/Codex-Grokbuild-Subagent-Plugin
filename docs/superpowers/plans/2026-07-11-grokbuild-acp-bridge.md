@@ -244,7 +244,7 @@ BridgeResult(outcome: Literal["ok", "error"], code: str | None,
 
 Enforce bounds for root (4096 bytes), prompt (65536 bytes), frame (262144
 bytes), transcript (1048576 bytes), stderr (262144 bytes), final text (8192
-characters), event summaries (128), and changed files (1024). Reject NUL,
+characters), event summaries (1024), and changed files (1024). Reject NUL,
 control, invalid UTF-8, credential markers, unsafe artifact paths, and
 oversized values. Keep the artifacts type exactly Mapping[str, str] | None.
 

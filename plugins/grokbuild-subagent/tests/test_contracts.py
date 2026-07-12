@@ -25,7 +25,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(contracts.MAX_TRANSCRIPT_BYTES, 1048576)
         self.assertEqual(contracts.MAX_STDERR_BYTES, 262144)
         self.assertEqual(contracts.MAX_FINAL_MESSAGE_CHARS, 8192)
-        self.assertEqual(contracts.MAX_EVENT_SUMMARIES, 128)
+        self.assertEqual(contracts.MAX_EVENT_SUMMARIES, 1024)
         self.assertEqual(contracts.MAX_CHANGED_FILES, 1024)
         self.assertEqual(
             set(contracts.FAILURE_CODES),
@@ -76,7 +76,7 @@ class ContractTests(unittest.TestCase):
     def test_completion_bounds_and_enum_validation(self) -> None:
         cases = (
             contracts.ACPCompletion("end_turn", "x" * (contracts.MAX_FINAL_MESSAGE_CHARS + 1), (), ()),
-            contracts.ACPCompletion("end_turn", None, tuple(self.event() for _ in range(129)), ()),
+            contracts.ACPCompletion("end_turn", None, tuple(self.event() for _ in range(1025)), ()),
             contracts.ACPCompletion("end_turn", None, (), tuple(contracts.ChangedFile(str(i), "added") for i in range(1025))),
             contracts.ACPCompletion("end_turn", None, (self.event("invalid", "unknown"),), ()),
             contracts.ACPCompletion("end_turn", None, (), (contracts.ChangedFile("x", "invalid"),)),

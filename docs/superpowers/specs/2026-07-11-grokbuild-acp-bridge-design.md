@@ -230,7 +230,7 @@ result.json are mode 0600. Only safe private artifact paths are returned.
 Raw frames, tool input/output, child output, environment values, secrets,
 session IDs, and thoughts never cross the MCP boundary. Public text and paths
 are UTF-8/control-safe and bounded (prompt 65536 bytes, final message 8192
-characters, 128 event summaries, 1024 changed files).
+characters, 1024 event summaries, 1024 changed files).
 
 ## Recursion guard
 

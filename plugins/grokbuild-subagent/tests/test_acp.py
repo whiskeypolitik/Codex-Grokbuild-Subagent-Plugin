@@ -270,6 +270,45 @@ class ACPClientTests(unittest.TestCase):
         )
         self.assert_process_stopped(process)
 
+    def test_event_projection_accepts_1024_and_rejects_1025th_summary(self) -> None:
+        class MatrixTransport(self.acp.ACPTransport):
+            def __init__(self, update_count: int) -> None:
+                update = {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "x"},
+                }
+                self.responses: list[dict[str, object]] = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    *(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {"sessionId": "session-1", "update": update},
+                        }
+                        for _ in range(update_count)
+                    ),
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                return None
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+        accepted = self.acp.ACPClient(transport=MatrixTransport(1024), deadline=time.monotonic() + 5)
+        try:
+            result = accepted.run("probe")
+        except self.acp.ACPError as exc:
+            self.fail(f"1024 valid mapped summaries should be accepted: {exc.code}")
+        self.assertEqual(len(result.event_summaries), 1024)
+
+        rejected = self.acp.ACPClient(transport=MatrixTransport(1025), deadline=time.monotonic() + 5)
+        with self.assertRaises(self.acp.ACPError) as raised:
+            rejected.run("probe")
+        self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+
     def test_all_official_unprojected_session_updates_are_validated_and_discarded(self) -> None:
         process, transport = self.spawn("official_updates")
         result = self.client(process, transport, mode="official_updates").run("inspect target")
