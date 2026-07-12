@@ -9,7 +9,8 @@ exchange is a typed error and is never retried through another transport.
 
 - Production starts through the plugin-local POSIX launcher `./scripts/launch_server.sh`, which selects executable Python 3.10+ in the exact order `GROKBUILD_PYTHON`, `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/usr/bin/python3`, then `PATH` `python3`; production code imports only the Python standard library.
 - The public MCP surface is exactly grok_review and grok_task.
-- Every MCP call starts one fresh Grok child and one fresh ACP session.
+- Each accepted run that reaches launch starts one fresh Grok child and
+  attempts one fresh ACP session.
 - grok_review has zero outer approval prompts. grok_task has exactly one outer
   approval before spawn. The child then runs with --always-approve.
 - Grok keeps its complete normal capability surface. The bridge adds no
@@ -156,22 +157,28 @@ Transport requirements:
   session/cancel notification. Cancellation, disconnect, timeout, EOF, and
   dispatcher errors wake all waiters and enter the one cleanup path.
 - That cleanup path is universal. On a successful prompt response it never
-  sends session/cancel: it closes child stdin, waits/reaps within the
-  remaining host deadline, sends TERM to the process group if the child or a
-  descendant stays open, sends KILL if still needed, reaps, and joins the one
-  stderr reader thread. On every non-success outcome, it sends session/cancel
-  once when a session exists, waits for clipped protocol grace, closes stdin,
-  sends TERM, waits for clipped TERM grace, sends KILL if needed, reaps, and
-  joins that stderr reader thread. stdout is read synchronously by the caller;
-  descendants are handled through process-group signaling, not watcher
-  threads. Every wait, join, and signal uses only the original host deadline;
-  no second clock is opened.
-- stderr is drained concurrently and joins are bounded. Process-group
-  termination/reaping must leave no child descendant or open pipe behind.
+  sends session/cancel: it closes child stdin, gives the child a brief wait
+  clipped to the remaining ACP child-lifecycle budget, sends TERM to the
+  process group if the child or a descendant stays open, sends KILL if still
+  needed, attempts a wait/reap when budget remains, closes the streams, and
+  joins the one stderr reader thread with the remaining budget. On every
+  non-success outcome, it sends session/cancel once when a session exists,
+  waits for clipped protocol grace, then follows the same close, signal,
+  bounded wait/reap, and bounded join path. stdout is read synchronously by the
+  caller; descendants are handled through process-group signaling, not watcher
+  threads. Receive, grace, signal, wait, and join steps do not open a second
+  lifecycle budget.
+- stderr is drained concurrently. With ordinary remaining budget, cleanup
+  tests observe the process group and descendant gone, pipes closed, and the
+  stderr reader joined. At the exact expired-budget edge, cleanup still closes
+  streams and signals the process group, but wait/reap and join receive no
+  extra time; it does not guarantee completed reap, thread exit, or pipe removal
+  before return.
 
-The child deadline is start+240 seconds and the host deadline is start+300
-seconds. No operation opens a second window; all grace and joins use remaining
-host time.
+The ACP child deadline is start+240 seconds and its child-lifecycle cleanup
+budget ends at start+300 seconds. This is not a whole-call wall-time guarantee:
+post-ACP Git/status capture, result projection, and artifact writes may finish
+later.
 
 ## Public result and private artifacts
 
@@ -253,9 +260,9 @@ Implementation has exactly three gates, detailed in the paired plan:
    production stays selected and the full suite remains green. Gate 1/2 tests
    and smoke must include a successful fake peer that deliberately keeps its
    stdin/stdout open after the prompt response and spawns a descendant that
-   stays open; the assertions require the process group, descendant, and pipes
-   gone after the call, the one stderr reader thread joined, stdout read
-   synchronously, and no watcher threads created.
+   stays open; the ordinary-budget assertions require the process group,
+   descendant, and pipes gone after the call, the one stderr reader thread
+   joined, stdout read synchronously, and no watcher threads created.
 2. Make one atomic production cutover, selecting ACP only and deleting the
    old command/parser/report/fake paths in that same commit.
 3. Verify portable packaging with focused launcher/metadata tests, policy, MCP smoke, plugin validation, and the remote macOS offline suite. No live Grok acceptance is required for this portability-only change. The earlier ACP Gate 3 live review/task exercise is ACP-cutover evidence, not a public-readiness gate. The independent implementation review must emit the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; native acceptance is authorized only for `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope. A portability-only diff records `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields are `NATIVE_DECISION: BLOCKED`.

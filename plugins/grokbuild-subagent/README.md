@@ -1,9 +1,10 @@
 # GrokBuild Subagent
 
 GrokBuild Subagent is a dependency-free trusted local bridge. Its public MCP
-surface is exactly `grok_review` and `grok_task`. Both calls create one fresh
-Grok child and one ACP v1 session; an ACP failure is typed and never retried
-through another transport.
+surface is exactly `grok_review` and `grok_task`. Each accepted run that reaches
+launch starts one fresh Grok child and attempts one fresh ACP v1 session; an ACP
+failure is typed and never retried through another transport. Pre-run
+validation, cancellation, or artifact setup failures may launch neither.
 
 ## Safe results and artifacts
 
@@ -43,7 +44,7 @@ From a clean clone, run the root README update procedure: fetch and fast-forward
 
 Codex invokes `./scripts/launch_server.sh` with `cwd: .` and no Python arguments. The launcher accepts only an absolute `GROKBUILD_PYTHON`, then checks `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/usr/bin/python3`, and `PATH` `python3`; every candidate must be executable and report Python 3.10 or newer. It preserves cwd/environment and executes `python -m bridge.server`.
 
-`runner.py` resolves Grok only as `Path.home() / ".grok/bin/grok"` and launches `agent --no-leader --always-approve stdio` over ACP. It never searches `PATH` for Grok and accepts no Grok override. Review sets `GROK_SANDBOX=read-only`; task removes inherited `GROK_SANDBOX`; both set `GROKBUILD_SUBAGENT_CHILD=1`. The child deadline is 240 seconds and the host deadline is 300 seconds. The existing ACP bounds, deadlines, cleanup, failure codes, bounded projection, artifact permissions, three sandbox checks, and approval modes are unchanged.
+`runner.py` resolves Grok only as `Path.home() / ".grok/bin/grok"` and launches `agent --no-leader --always-approve stdio` over ACP. It never searches `PATH` for Grok and accepts no Grok override. Review sets `GROK_SANDBOX=read-only`; task removes inherited `GROK_SANDBOX`; both set `GROKBUILD_SUBAGENT_CHILD=1`. ACP child work has a deadline of 240 seconds, and the ACP child-lifecycle cleanup budget ends 300 seconds after the run starts. Receive, grace, signal, wait, and stderr-join steps do not open a second lifecycle budget; final waits and joins are clipped to the time remaining. At the exact expired-budget edge, cleanup closes streams and signals the process group but does not guarantee completed reap, thread exit, or pipe removal before return. The 300-second value is not a whole-call wall-time guarantee: post-ACP Git/status capture, result projection, and artifact writes may finish later. The existing ACP bounds, failure codes, bounded projection, artifact permissions, three sandbox checks, and approval modes are unchanged.
 
 Task requires a clean linked worktree immediately before spawn.
 

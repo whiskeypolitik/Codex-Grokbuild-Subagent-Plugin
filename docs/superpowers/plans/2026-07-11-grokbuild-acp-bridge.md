@@ -15,9 +15,9 @@ and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-
 
 ## Shared contract
 
-- ACP v1 over stdio is the sole production child path. Every MCP call gets one
-  fresh Grok child and one fresh ACP session; an ACP failure is never retried
-  through another transport.
+- ACP v1 over stdio is the sole production child path. Each accepted run that
+  reaches launch gets one fresh Grok child and attempts one fresh ACP session;
+  an ACP failure is never retried through another transport.
 - The public surface remains exactly grok_review and grok_task. Source
   approval metadata remains review=approve (zero outer prompts) and
   task=prompt (one outer approval). The task child is launched with
@@ -36,9 +36,13 @@ and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-
   worktree. No host, executable, image, profile-guide, or release fingerprint
   table is maintained.
 - The Git helper bounds are `MAX_GIT_INVENTORY_BYTES = 4_194_304` for `git ls-files -z --cached` and `MAX_GIT_STATUS_BYTES = 4_194_304` for `git status --porcelain=v1 -z --untracked-files=all`. Read every helper stdout/stderr stream incrementally with cap+1 detection; never buffer unbounded output. On overflow, terminate and reap the Git child, discard partial bytes, and emit only `OUTPUT_OVERFLOW` with no partial public result. Exactly-bound output succeeds; one byte over fails.
-- Child work stops at start+240 seconds. The host deadline is start+300
-  seconds. Cleanup clips each five-second protocol and TERM grace to the
-  remaining host time, then KILLs if necessary and reaps.
+- ACP child work stops at start+240 seconds, and its child-lifecycle cleanup
+  budget ends at start+300 seconds. Protocol and TERM grace, process waits, and
+  the stderr join are clipped to the remaining lifecycle budget. At the exact
+  expired-budget edge, cleanup closes streams and signals the process group but
+  does not guarantee completed reap, thread exit, or pipe removal. This budget
+  is not a whole-call deadline: post-ACP Git/status capture, result projection,
+  and artifact writes may finish later.
 - Artifacts are private mode-0700 directories and mode-0600 files. Public
   results contain bounded `agent_message_chunk` text forwarded without
   comprehensive redaction, fixed protocol-derived event summaries, changed
@@ -178,10 +182,10 @@ Unknown extension fields/notifications are ignored only after bounded private
 recording; malformed known frames and invalid update discriminators are typed
 `ACP_PROTOCOL_ERROR` failures.
 
-The cleanup test matrix covers successful response, cancellation,
-disconnect, timeout, EOF, and dispatcher failure. The successful fake peer
-deliberately keeps stdin/stdout open after its prompt response and spawns a
-descendant; assert no process-group member, descendant, or pipe survives and
+The ordinary-budget cleanup test matrix covers successful response,
+cancellation, disconnect, timeout, EOF, and dispatcher failure. The successful
+fake peer deliberately keeps stdin/stdout open after its prompt response and
+spawns a descendant; assert no process-group member, descendant, or pipe survives and
 the one stderr reader thread is joined; stdout is read synchronously and no
 watcher threads are created. Non-success tests assert one cancel only when a
 session exists, clipped grace, close, TERM/KILL fallback, reap, and joins.
@@ -213,10 +217,11 @@ python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
 git diff --check
 ~~~
 
-Expected result: the focused tests exit 0 with OK, no hanging child/thread
-remains, and diff-check is clean. Commit only the five Gate 1 paths. The
-production server, contracts, runner, smoke, policy, README, metadata, and
-old fake peer remain untouched and still use the pre-cutover behavior.
+Expected result: the ordinary-budget focused tests exit 0 with OK, no hanging
+child/thread remains, and diff-check is clean. Commit only the five Gate 1
+paths. The production server, contracts, runner, smoke, policy, README,
+metadata, and old fake peer remain untouched and still use the pre-cutover
+behavior.
 
 ## Gate 2 — one atomic production cutover
 
@@ -259,9 +264,10 @@ runner.py must:
    `INVALID_ROOT` for non-Git, subdirectory, empty, or no-file roots. Review
    need not be clean. Task requires a real clean linked worktree immediately
    before spawn.
-2. Create the private run directory and prompt artifact, derive absolute child
-   and host deadlines from one monotonic start, and launch the exact ACP
-   command/environment from the shared contract.
+2. Create the private run directory and prompt artifact, derive the absolute
+   child deadline and ACP child-lifecycle cleanup budget from one monotonic
+   start, and launch the exact ACP command/environment from the shared
+   contract.
 3. Run ACP initialize/session/new/prompt/update, perform exactly three review
    sandbox checks (after the initialize response and before `session/new`,
    after the `session/new` response, and immediately before
@@ -271,13 +277,16 @@ runner.py must:
    for cancel, disconnect, timeout, close, and reverse requests.
 4. Read stdout synchronously in bounded chunks and drain stderr in one bounded
    reader thread. Use one universal cleanup path: on success, do not send
-   session/cancel; close stdin, wait/reap within remaining host time, TERM/KILL
-   the process group if the child or a descendant stays open, reap, and join
-   the stderr reader thread. On non-success, send session/cancel once when a
-   session exists, wait clipped protocol grace, close stdin, TERM/KILL/reap,
-   and join that same stderr reader thread. Descendants are handled through
-   process-group signaling; no watcher threads are created. No operation
-   extends start+300 or leaves a descendant, pipe, or thread.
+   session/cancel; close stdin, TERM/KILL the process group if the child or a
+   descendant stays open, and attempt wait/reap and the stderr-reader join
+   within the remaining ACP child-lifecycle budget. On non-success, send
+   session/cancel once when a session exists, wait clipped protocol grace, then
+   follow that same close, signal, bounded wait/reap, and bounded join path.
+   Descendants are handled through process-group signaling; no watcher threads
+   are created. No extra wait/join budget opens at start+300: at the exact
+   expired-budget edge, streams close and the process group is signaled, but
+   completed reap, thread exit, and pipe removal are not guaranteed before
+   return. Step 5 post-ACP work may finish later than start+300.
 5. For task, derive changed files from one post-run
    git status --porcelain=v1 -z --untracked-files=all. For review, compare
    the exact bounded porcelain-v1-z status bytes captured before spawn and
@@ -300,10 +309,10 @@ may repeat sensitive content.
   projection, one fresh session per call, reverse-permission cancellation,
   the exactly-three sandbox probe checkpoints, and safe artifact paths. Its
   successful peer deliberately keeps stdin/stdout open and spawns a
-  descendant after the prompt response; smoke asserts the process group,
-  descendant, and pipes are gone, the stderr reader thread is joined, stdout
-  is read synchronously, and no watcher threads are created. It also covers
-  cancellation/disconnect/timeout cleanup.
+  descendant after the prompt response; ordinary-budget smoke asserts the
+  process group, descendant, and pipes are gone, the stderr reader thread is
+  joined, stdout is read synchronously, and no watcher threads are created. It
+  also covers cancellation/disconnect/timeout cleanup.
 - check_plugin_policy.py parses source and exact tokenized argv. It rejects
   tool filters, capability-disabling flags, turn caps, and the removed
   command/report path while accepting --always-approve. It must not depend on
@@ -340,11 +349,11 @@ git diff --check
 
 Expected result: every focused test exits 0 with OK, policy prints PASS, smoke
 completes with safe artifacts, and diff-check has no output. The focused tests
-must have no orphan process or thread. Then search source for removed command/report
-symbols, placeholders, or a second transport and search for the retained ACP
-command, environment markers, session/prompt, and session/cancel. The
-removed-symbol search must be empty. Commit the complete atomic cutover only
-after both searches and all tests pass.
+must have no orphan process or thread in the ordinary-budget cases. Then search
+source for removed command/report symbols, placeholders, or a second transport
+and search for the retained ACP command, environment markers, session/prompt,
+and session/cancel. The removed-symbol search must be empty. Commit the complete
+atomic cutover only after both searches and all tests pass.
 
 ## Gate 3 — packaging portability and optional native acceptance
 
