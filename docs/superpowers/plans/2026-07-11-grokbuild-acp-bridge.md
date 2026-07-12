@@ -60,9 +60,16 @@ and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-
   ID 2, canonical cwd, `additionalDirectories: []`, `mcpServers: []`),
   session/prompt (request ID 3, the returned session ID, and exactly
   `prompt: [{"type":"text","text": prompt}]`), session/update, and
-  session/cancel. Echo response IDs exactly; accept only null/int64/string
-  IDs and reject booleans, fractional numbers, and out-of-range integers.
-  Require the initialize response protocolVersion to equal integer 1.
+  session/cancel. Core `initialize`, `session/new`, and `session/prompt`
+  responses must echo the exact integer IDs 1/2/3 respectively and carry
+  object results; require the initialize response protocolVersion to equal
+  integer 1. Accept only null/int64/string incoming `RequestId` values and
+  reject booleans,
+  fractional numbers, and out-of-range integers. While awaiting a core
+  response, accept and ignore each novel non-reserved string-ID response with
+  an object result once; it need not correspond to an outgoing bridge request.
+  Reserved/reused/invalid extension IDs, an error, or a missing/non-object
+  extension result are `ACP_PROTOCOL_ERROR`.
 - Map `agent_message_chunk` and `plan` to fixed-status `unknown` summaries;
   copy tool status only from `pending|in_progress|completed|failed` (missing
   or null becomes `unknown`); and build final_message only by bounded
@@ -167,9 +174,13 @@ session/cancel notification. Assert the exact fixtures, with
 {"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"cancelled"}}}
 ~~~
 
-Require response-ID echo for initialize/session/new/prompt and the
-permission response, require initialize `result.protocolVersion == 1`, and
-reject any mismatched ID or protocol version. Project the update fixture to
+Require exact integer response-ID echo for initialize/session/new/prompt and
+exact request-ID echo in the permission response, require initialize
+`result.protocolVersion == 1`, and reject any mismatched core ID or protocol
+version. Accept and ignore each novel non-reserved string-ID response with an
+object result once while awaiting a core response, even without a matching
+outgoing bridge request; reject reserved, reused, invalid, error, missing, or
+non-object extension responses. Project the update fixture to
 `agent_message/unknown` and `final_message == "done"`; project `plan` to
 `plan/unknown`; project both `tool_call` and `tool_call_update` with tool status
 copied only from the official enum, with missing or null mapping to `unknown`;
@@ -305,9 +316,10 @@ may repeat sensitive content.
 
 - mcp_smoke.py uses the fake ACP peer to verify the two tool names, exact
   JSON-RPC 2.0 initialize/session/new/session/prompt/session/update fixtures,
-  protocol-version and response-ID validation, the fixed event/final-message
-  projection, one fresh session per call, reverse-permission cancellation,
-  the exactly-three sandbox probe checkpoints, and safe artifact paths. Its
+  protocol-version and core/extension response-ID validation, the fixed
+  event/final-message projection, one fresh session per call,
+  reverse-permission cancellation, the exactly-three sandbox probe
+  checkpoints, and safe artifact paths. Its
   successful peer deliberately keeps stdin/stdout open and spawns a
   descendant after the prompt response; ordinary-budget smoke asserts the
   process group, descendant, and pipes are gone, the stderr reader thread is

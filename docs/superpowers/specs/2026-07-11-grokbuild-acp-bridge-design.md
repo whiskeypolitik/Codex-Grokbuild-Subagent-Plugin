@@ -100,9 +100,16 @@ Transport requirements:
   `"jsonrpc":"2.0"`. Outgoing request IDs are the integers 1, 2, and 3 for
   initialize, session/new, and session/prompt. Incoming `RequestId` values
   are only JSON null, an int64 integer, or a string; booleans, fractional
-  numbers, out-of-range integers, and other types are rejected. A response
-  ID must echo the corresponding request ID as the exact JSON value and type
-  (including null); IDs are never coerced or reused.
+  numbers, out-of-range integers, and other types are rejected. The core
+  initialize, session/new, and session/prompt responses must echo the exact
+  integer IDs 1, 2, and 3 respectively and carry an object `result` that then
+  passes method-specific validation; core IDs are never coerced. While waiting
+  for a core response, the client also accepts and ignores each novel
+  non-reserved string-ID response with an object `result` once. That extension
+  response need not correspond to an outgoing bridge request. Reserved core
+  IDs (integer or string forms of 1, 2, or 3) used as extension responses,
+  non-string extension IDs, reused extension IDs, an `error`, or a
+  missing/non-object extension `result` are `ACP_PROTOCOL_ERROR`.
 - The exact wire fixtures are:
 
   ~~~json
@@ -118,7 +125,8 @@ Transport requirements:
   `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-1"}}`,
   and `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}`.
   The client requires the initialize response protocolVersion to be the
-  integer 1 and validates every response ID before accepting its result.
+  integer 1 and validates every core or extension response under the rules
+  above before using or ignoring its result.
   `additionalDirectories` is always the empty array and `mcpServers` is
   always the honest empty array; the returned session ID is used unchanged.
 - An agent update is the exact notification shape
