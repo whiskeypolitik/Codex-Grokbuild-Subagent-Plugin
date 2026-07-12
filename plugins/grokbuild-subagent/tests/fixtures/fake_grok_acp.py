@@ -15,6 +15,7 @@ MODE = os.environ.get("FAKE_ACP_MODE", "success")
 FRAMES = Path(os.environ.get("FAKE_ACP_FRAMES", "/private/tmp/fake-acp-frames.ndjson"))
 DESCENDANT = Path(os.environ.get("FAKE_ACP_DESCENDANT_PID", "/private/tmp/fake-acp-descendant.pid"))
 ENVIRONMENT = os.environ.get("FAKE_ACP_ENVIRONMENT")
+READY = Path(os.environ.get("FAKE_ACP_READY", "/private/tmp/fake-acp-ready"))
 SESSION_ID = "runtime-session" if MODE == "non_default" else "session-1"
 
 
@@ -64,6 +65,10 @@ def main() -> int:
         sys.stderr.flush()
         time.sleep(5)
         return 0
+    if MODE == "delayed_policy":
+        time.sleep(0.05)
+        READY.parent.mkdir(parents=True, exist_ok=True)
+        READY.write_text("ready", encoding="utf-8")
     if MODE == "bad_id":
         send({"jsonrpc": "2.0", "id": 99, "result": {"protocolVersion": 1}})
     elif MODE == "bad_version":
@@ -81,6 +86,15 @@ def main() -> int:
     if prompt is None:
         return 0
     record(prompt)
+    if MODE == "extension_response":
+        send({
+            "jsonrpc": "2.0",
+            "id": "grok-extension-1",
+            "result": {"opaque": {"value": "ignored"}},
+        })
+        send({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+        sys.stdin.buffer.read()
+        return 0
     if MODE == "non_json_constant":
         sys.stdout.write(
             '{"jsonrpc":"2.0","method":"extension/notice","params":{"private":{"value":NaN}}}\n'

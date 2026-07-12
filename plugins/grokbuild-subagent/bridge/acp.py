@@ -32,6 +32,8 @@ PROTOCOL_GRACE_SECONDS = 5.0
 TERM_GRACE_SECONDS = 5.0
 
 _STATUS_VALUES = frozenset({"pending", "in_progress", "completed", "failed"})
+_CORE_RESPONSE_IDS = frozenset({1, 2, 3})
+_CORE_RESPONSE_ID_STRINGS = frozenset({"1", "2", "3"})
 _TOOL_KIND_VALUES = frozenset(
     {"read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"}
 )
@@ -392,6 +394,7 @@ class ACPClient:
         self._prompt_send_active = False
         self._session_id: str | None = None
         self._reverse_ids: set[Any] = set()
+        self._extension_response_ids: set[str] = set()
         self._policy_error = False
         self._policy_deadline: float | None = None
         self._events: list[EventSummary] = []
@@ -490,12 +493,31 @@ class ACPClient:
             raise ACPError("ACP_PROTOCOL_ERROR", "ACP request ID is invalid")
         return frame
 
+    @staticmethod
+    def _is_reserved_core_response_id(value: Any) -> bool:
+        return (type(value) is int and value in _CORE_RESPONSE_IDS) or (
+            type(value) is str and value in _CORE_RESPONSE_ID_STRINGS
+        )
+
+    def _validate_extension_response(self, frame: dict[str, object]) -> None:
+        response_id = frame.get("id")
+        if type(response_id) is not str or self._is_reserved_core_response_id(response_id):
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP extension response ID is reserved or invalid")
+        if response_id in self._extension_response_ids:
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP extension response ID was reused")
+        if "error" in frame or "result" not in frame or not isinstance(frame.get("result"), dict):
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP extension response result is invalid")
+        self._extension_response_ids.add(response_id)
+
     def _receive_until_response(self, expected_id: Any) -> dict[str, object]:
         while True:
             deadline = self._policy_deadline if self._policy_deadline is not None else self.prompt_deadline
             frame = self._validate_frame(self.transport.receive(deadline))
             if "method" in frame:
                 self._handle_message(frame)
+                continue
+            if "id" in frame and isinstance(frame.get("id"), str) and not self._is_reserved_core_response_id(frame["id"]):
+                self._validate_extension_response(frame)
                 continue
             if "id" not in frame or not _same_id(frame["id"], expected_id):
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP response ID does not echo request ID")
@@ -941,8 +963,6 @@ class ACPClient:
         try:
             if self._cancel_event.is_set():
                 raise ACPError("GROK_CANCELLED", "ACP call cancelled")
-            self._sandbox_checkpoint("after_spawn")
-            self._raise_if_cancelled()
             self._send({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -960,6 +980,8 @@ class ACPClient:
             version = initialize.get("protocolVersion")
             if type(version) is not int or version != 1:
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP protocol version is not 1")
+            self._sandbox_checkpoint("after_spawn")
+            self._raise_if_cancelled()
             self._send({
                 "jsonrpc": "2.0",
                 "id": 2,

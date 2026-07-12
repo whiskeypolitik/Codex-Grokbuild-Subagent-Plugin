@@ -36,6 +36,17 @@ class _Probe:
         self.calls.append((pid, os.fspath(root), os.fspath(existing_file)))
 
 
+class _DelayedPolicyProbe(_Probe):
+    def __init__(self, readiness: Path) -> None:
+        super().__init__()
+        self.readiness = readiness
+
+    def check(self, pid: int, root: Path, existing_file: Path) -> None:
+        if not self.readiness.exists():
+            raise runner.sandbox_pid.SandboxError("ACP_SANDBOX_ERROR", "sandbox policy is not ready")
+        super().check(pid, root, existing_file)
+
+
 def _server_handshake() -> dict[str, object]:
     output = io.StringIO()
     transcript = "".join(
@@ -72,6 +83,7 @@ def _run_fake(
         "FAKE_ACP_FRAMES": os.fspath(frames),
         "FAKE_ACP_DESCENDANT_PID": os.fspath(descendant),
         "FAKE_ACP_ENVIRONMENT": os.fspath(home / f"{mode}.env.json"),
+        "FAKE_ACP_READY": os.fspath(home / f"{mode}.ready"),
     }
     fake_command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
     real_spawn = runner._spawn
@@ -195,6 +207,28 @@ def main() -> None:
         assert descendant.exists() and _pid_dead(int(descendant.read_text(encoding="ascii")))
         _assert_wire_frames(frames)
 
+        extension = _run_fake(
+            "extension_response",
+            root,
+            home,
+            frames=home / "extension-response.ndjson",
+            descendant=home / "extension-response.pid",
+            probe=probe,
+        )
+        assert extension["outcome"] == "ok"
+
+        delayed_probe = _DelayedPolicyProbe(home / "delayed_policy.ready")
+        delayed = _run_fake(
+            "delayed_policy",
+            root,
+            home,
+            frames=home / "delayed-policy.ndjson",
+            descendant=home / "delayed-policy.pid",
+            probe=delayed_probe,
+        )
+        assert delayed["outcome"] == "ok"
+        assert len(delayed_probe.calls) == 3
+
         bad_version = _run_fake(
             "bad_version",
             root,
@@ -286,6 +320,8 @@ def main() -> None:
             "acp": {
                 "review_checks": len(probe.calls),
                 "success": True,
+                "extension_response": extension["outcome"],
+                "delayed_policy": delayed["outcome"],
                 "permission": permission["code"],
                 "disconnect": disconnect["code"],
                 "timeout": timeout["code"],

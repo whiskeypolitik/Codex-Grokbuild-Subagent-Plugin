@@ -441,7 +441,9 @@ class RunnerTests(unittest.TestCase):
         thread.start()
         time.sleep(0.15)
         token.disconnect()
-        thread.join(5.0)
+        # The production cleanup path may consume the full clipped five-second
+        # protocol grace before TERM/KILL; leave a margin for scheduling.
+        thread.join(6.0)
         self.assertFalse(thread.is_alive())
         self.assertEqual(holder["result"]["code"], "GROK_CANCELLED")
 

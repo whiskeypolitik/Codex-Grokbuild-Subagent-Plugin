@@ -125,6 +125,59 @@ class ACPClientTests(unittest.TestCase):
             },
         })
 
+    def test_live_shaped_extension_response_is_ignored_before_prompt_completion(self) -> None:
+        process, transport = self.spawn("extension_response")
+        result = self.client(process, transport, mode="extension_response").run("inspect target")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assert_process_stopped(process)
+
+    def test_extension_response_validation_rejects_malformed_reserved_numeric_and_reused_ids(self) -> None:
+        acp = self.acp
+
+        class SequenceTransport(acp.ACPTransport):
+            def __init__(self, responses: list[dict[str, object]]) -> None:
+                self.responses = list(responses)
+
+            def send(self, message: dict[str, object]) -> None:
+                return None
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                if self.responses:
+                    return self.responses.pop(0)
+                while time.monotonic() < deadline:
+                    time.sleep(0.001)
+                raise acp.ACPError("GROK_TIMEOUT", "sequence exhausted")
+
+        prefix = [
+            {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+            {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+        ]
+        completion = {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
+        malformed = [
+            {"jsonrpc": "2.0", "id": "opaque", "result": []},
+            {"jsonrpc": "2.0", "id": "opaque"},
+            {"jsonrpc": "2.0", "id": "opaque", "error": {"code": -1, "message": "extension failure"}},
+            {"jsonrpc": "2.0", "id": 3, "result": {}},
+            {"jsonrpc": "2.0", "id": 99, "result": {}},
+        ]
+        for frame in malformed:
+            with self.subTest(frame=frame):
+                transport = SequenceTransport(prefix + [frame, completion])
+                with self.assertRaises(acp.ACPError) as raised:
+                    acp.ACPClient(transport=transport, deadline=time.monotonic() + 1).run("probe")
+                self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+
+        extension = {"jsonrpc": "2.0", "id": "opaque", "result": {"private": True}}
+        transport = SequenceTransport(prefix + [extension, extension, completion])
+        with self.assertRaises(acp.ACPError) as raised:
+            acp.ACPClient(transport=transport, deadline=time.monotonic() + 1).run("probe")
+        self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+
+        transport = SequenceTransport(prefix + [extension])
+        with self.assertRaises(acp.ACPError) as raised:
+            acp.ACPClient(transport=transport, deadline=time.monotonic() + 0.05).run("probe")
+        self.assertEqual(raised.exception.code, "GROK_TIMEOUT")
+
     def test_permission_request_is_cancelled_once_and_returns_policy_error(self) -> None:
         process, transport = self.spawn("permission")
         with self.assertRaises(self.acp.ACPError) as raised:
@@ -665,6 +718,112 @@ class ACPClientTests(unittest.TestCase):
             ["initialize", "session/new", "session/cancel"],
         )
         self.assertFalse(any(frame.get("method") == "session/prompt" for frame in transport.sent))
+
+    def test_first_sandbox_checkpoint_waits_for_delayed_initialize_readiness(self) -> None:
+        events: list[str] = []
+
+        class DelayedTransport(self.acp.ACPTransport):
+            def __init__(self) -> None:
+                self.responses = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                events.append(f"send:{message.get('method')}")
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                response = self.responses.pop(0)
+                if response.get("id") == 1:
+                    time.sleep(0.02)
+                    events.append("initialize-ready")
+                return response
+
+        class ReadinessLifecycle:
+            def after_spawn(self) -> None:
+                if "initialize-ready" not in events:
+                    raise self.acp.ACPError("ACP_SANDBOX_ERROR", "sandbox policy was not ready")
+                events.append("after_spawn")
+
+            def after_session_new(self) -> None:
+                events.append("after_session_new")
+
+            def before_prompt(self) -> None:
+                events.append("before_prompt")
+
+        lifecycle = ReadinessLifecycle()
+        lifecycle.acp = self.acp
+        result = self.acp.ACPClient(
+            transport=DelayedTransport(),
+            deadline=time.monotonic() + 2,
+            sandbox_lifecycle=lifecycle,
+        ).run("inspect target")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertLess(events.index("initialize-ready"), events.index("after_spawn"))
+        self.assertLess(events.index("after_spawn"), events.index("send:session/new"))
+        self.assertEqual(
+            [event for event in events if event in {"after_spawn", "after_session_new", "before_prompt"}],
+            ["after_spawn", "after_session_new", "before_prompt"],
+        )
+
+    def test_sandbox_readiness_faults_fail_closed_before_session_creation(self) -> None:
+        sandbox = importlib.import_module("bridge.sandbox_pid")
+        probe_file = self.tmp / "sandbox-probe.txt"
+        probe_file.write_text("probe\n", encoding="utf-8")
+
+        class FaultTransport(self.acp.ACPTransport):
+            def __init__(self) -> None:
+                self.sent: list[dict[str, object]] = []
+                self.responses = [
+                    {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                ]
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+        def valid_policy(pid: int, operation: str, path: str) -> int:
+            return 0 if operation == "file-read*" else 1
+
+        def late_policy(pid: int, operation: str, path: str) -> int:
+            raise sandbox.SandboxError("ACP_SANDBOX_ERROR", "sandbox policy was not ready")
+
+        cases = {
+            "missing": sandbox.SandboxProbe(),
+            "late": sandbox.SandboxProbe(
+                sandbox_check=late_policy,
+                identity=lambda pid: (pid, "same-process"),
+            ),
+            "wrong_policy": sandbox.SandboxProbe(
+                sandbox_check=lambda pid, operation, path: 0,
+                identity=lambda pid: (pid, "same-process"),
+            ),
+            "child_exit": sandbox.SandboxProbe(
+                sandbox_check=valid_policy,
+                identity=lambda pid: None,
+            ),
+        }
+        for label, probe in cases.items():
+            with self.subTest(fault=label):
+                transport = FaultTransport()
+                lifecycle = sandbox.SandboxLifecycle(
+                    probe,
+                    pid=os.getpid(),
+                    root=self.tmp,
+                    existing_file=probe_file,
+                )
+                with self.assertRaises(self.acp.ACPError) as raised:
+                    self.acp.ACPClient(
+                        transport=transport,
+                        deadline=time.monotonic() + 1,
+                        sandbox_lifecycle=lifecycle,
+                    ).run("inspect target")
+                self.assertEqual(raised.exception.code, "ACP_SANDBOX_ERROR")
+                self.assertFalse(any(frame.get("method") == "session/new" for frame in transport.sent))
 
     def test_cancellation_winning_after_final_check_skips_prompt_send(self) -> None:
         class RaceTransport(self.acp.ACPTransport):
