@@ -74,10 +74,13 @@ and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-
   copy tool status only from `pending|in_progress|completed|failed` (missing
   or null becomes `unknown`); and build final_message only by bounded
   concatenation of text in `agent_message_chunk` content. Never expose titles,
-  plan entries, paths, arguments, rawInput, or rawOutput. A reverse
-  `session/request_permission` gets one legal cancelled result with the exact
-  request ID, one session/cancel, bounded post-cancel updates, then public
-  `ACP_POLICY_ERROR`.
+  plan entries, paths, arguments, rawInput, or rawOutput. Only a reverse
+  `session/request_permission` received while the prompt is in flight and
+  carrying a nonempty `sessionId` equal to the established active session gets
+  one legal cancelled result with the exact request ID, one session/cancel,
+  bounded post-cancel updates, then public `ACP_POLICY_ERROR`. Pre-session,
+  null-session, mismatched-session, and out-of-scope requests fail closed with
+  `ACP_PROTOCOL_ERROR`.
 - Any ACP frame, transcript, stderr, or semantic-projection bound overflow is
   the same `OUTPUT_OVERFLOW` code used by the Git helpers; malformed known
   frames and invalid update discriminators remain `ACP_PROTOCOL_ERROR`.

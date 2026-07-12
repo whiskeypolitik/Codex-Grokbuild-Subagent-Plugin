@@ -13,13 +13,14 @@ GrokBuild Codex Plugin is an unofficial macOS project. Keep changes small, revie
 From `plugins/grokbuild-subagent`:
 
 ```bash
-python3 -m unittest -v tests.test_launcher tests.test_runner tests.test_plugin_metadata tests.test_docs tests.test_public_docs
+python3 -m unittest -v tests.test_launcher tests.test_runner tests.test_plugin_metadata tests.test_docs tests.test_public_docs tests.test_repo_validator
 python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
 python3 scripts/mcp_smoke.py
+python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
 ```
 
-`tests.test_runner` includes a real `sandbox-exec` probe. It may fail with `sandbox_apply: Operation not permitted` in nested or restricted macOS sandboxes; an unrestricted macOS host or CI run is authoritative.
+`tests.test_runner` includes a real `sandbox-exec` probe. `sandbox_apply: Operation not permitted` under a nested or restricted macOS sandbox is an environmental `BLOCKED` result, not PASS or FAIL; an unrestricted macOS host or CI run is authoritative.
 
 Focused local checks must not invoke live Grok or require credentials.
 
@@ -27,8 +28,8 @@ Focused local checks must not invoke live Grok or require credentials.
 
 - Keep exactly `grok_review` and `grok_task` public.
 - Preserve zero review approvals, one task approval, the workspace sandbox, Grok's complete normal capability surface, and the inherited recursion marker.
-- Preserve `Path.home() / ".grok/bin/grok"`, bounded ACP/Git streams, process-group cleanup, private artifacts, and safe result projection.
-- Do not expose prompts, raw frames, tool input/output, stderr, secrets, session IDs, or environment values.
+- Preserve `Path.home() / ".grok/bin/grok"`, bounded ACP/Git streams, process-group cleanup, private artifacts, and bounded result projection.
+- Do not directly project prompts, raw frames, tool input/output, stderr, secrets, session IDs, or environment values. Bounded `final_message` text may nevertheless repeat sensitive prompt, repository, or environment content; its credential-marker guard is not comprehensive redaction.
 
 ## Pull requests
 

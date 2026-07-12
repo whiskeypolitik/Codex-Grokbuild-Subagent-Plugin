@@ -1,6 +1,6 @@
 # GrokBuild Codex Plugin
 
-GrokBuild Codex Plugin is an unofficial macOS Codex plugin that delegates a read-only review or an explicitly approved implementation task to a local GrokBuild CLI through ACP v1. It is designed for a trusted personal workstation and keeps bridge results small and safe to inspect.
+GrokBuild Codex Plugin is an unofficial macOS Codex plugin that delegates a read-only review or an explicitly approved implementation task to a local GrokBuild CLI through ACP v1. This repository is currently private and unpublished and is being prepared for an eventual public beta; repository visibility, release, and publication remain separate actions requiring explicit authorization. It is designed for a trusted personal workstation and keeps bridge results small to inspect.
 
 > Unofficial project: this repository is not affiliated with or endorsed by OpenAI, xAI, Codex, or Grok.
 
@@ -51,7 +51,7 @@ codex plugin remove "grokbuild-subagent@$MARKETPLACE_NAME"
 
 ## Safety and data behavior
 
-The public MCP surface is exactly `grok_review` and `grok_task`. Review is read-only with zero outer approval prompts. Task has one outer approval, then uses the workspace sandbox and Grok's complete normal capabilities; the child runs with `--always-approve` only after that approval. The bridge adds no tool filters, capability-disabling flags, internal turn cap, telemetry, or network service. Prompts, ACP frames, stderr, provenance, and results stay in private artifacts below `$HOME/Library/Application Support/grokbuild-subagent/runs`; only bounded safe result fields and safe artifact paths cross MCP.
+The public MCP surface is exactly `grok_review` and `grok_task`. Review is read-only with zero outer approval prompts. Task has one outer approval, then uses the workspace sandbox and Grok's complete normal capabilities; the child runs with `--always-approve` only after that approval. The bridge adds no tool filters, capability-disabling flags, internal turn cap, telemetry, or network service. Prompts, ACP frames, stderr, provenance, and results stay in private artifacts below `$HOME/Library/Application Support/grokbuild-subagent/runs`; only bounded result fields and safe artifact paths cross MCP. Bounded `final_message` text may repeat sensitive prompt, repository, or environment content and is not comprehensively redacted.
 
 ## Troubleshooting
 
