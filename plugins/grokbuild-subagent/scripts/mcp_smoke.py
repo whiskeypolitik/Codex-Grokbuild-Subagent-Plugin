@@ -181,8 +181,9 @@ def _cleanup_evidence(capture: dict[str, object], descendant: Path) -> dict[str,
 def main() -> None:
     metadata = json.loads(MCP_PATH.read_text(encoding="utf-8"))
     config = metadata["mcpServers"]["grokbuild-subagent"]
-    assert config["command"] == "/opt/homebrew/bin/python3"
-    assert config["args"] == ["-m", "bridge.server"]
+    assert config["command"] == "./scripts/launch_server.sh"
+    assert config["args"] == []
+    assert config["cwd"] == "."
     assert config["tools"]["grok_review"]["approval_mode"] == "approve"
     assert config["tools"]["grok_task"]["approval_mode"] == "prompt"
 

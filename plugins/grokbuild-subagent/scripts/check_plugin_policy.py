@@ -13,9 +13,9 @@ from typing import Any
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_NAME = "grokbuild-subagent"
-EXPECTED_COMMAND = "/opt/homebrew/bin/python3"
-EXPECTED_ARGS = ["-m", "bridge.server"]
-EXPECTED_CWD = str(PLUGIN_ROOT)
+EXPECTED_COMMAND = "./scripts/launch_server.sh"
+EXPECTED_ARGS = []
+EXPECTED_CWD = "."
 EXPECTED_TOOLS = ["grok_review", "grok_task"]
 
 _TOP_LEVEL_KEYS = {
@@ -58,6 +58,26 @@ def validate_metadata(value: Any) -> None:
     _expect(value["tool_timeout_sec"] == 300.0, "tool timeout is not 300 seconds")
 
 
+def validate_mcp_metadata(value: Any) -> None:
+    _expect(isinstance(value, dict), "MCP metadata must be a JSON object")
+    server = value.get("mcpServers", {}).get(EXPECTED_NAME)
+    _expect(isinstance(server, dict), "MCP server metadata is missing")
+    _expect(server["command"] == EXPECTED_COMMAND, "unexpected MCP command")
+    _expect(server["args"] == EXPECTED_ARGS, "unexpected MCP arguments")
+    _expect(server["cwd"] == EXPECTED_CWD, "unexpected MCP cwd")
+    _expect(server["enabled_tools"] == EXPECTED_TOOLS, "MCP enabled tool list is not exact")
+    _expect(server["default_tools_approval_mode"] == "prompt", "MCP default approval mode is not prompt")
+    _expect(
+        server["tools"] == {
+            "grok_review": {"approval_mode": "approve"},
+            "grok_task": {"approval_mode": "prompt"},
+        },
+        "MCP tool approval map is not exact",
+    )
+    _expect(server["startup_timeout_sec"] == 30, "MCP startup timeout is not 30 seconds")
+    _expect(server["tool_timeout_sec"] == 300, "MCP tool timeout is not 300 seconds")
+
+
 def _token_text(path: Path) -> str:
     try:
         with path.open("rb") as handle:
@@ -84,6 +104,11 @@ def check_path(path: Path) -> None:
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PolicyError(f"could not read JSON input: {exc}") from exc
     validate_metadata(value)
+    try:
+        mcp = json.loads((PLUGIN_ROOT / ".mcp.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise PolicyError(f"could not read MCP metadata: {exc}") from exc
+    validate_mcp_metadata(mcp)
     validate_source_policy()
 
 

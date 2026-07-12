@@ -1,7 +1,7 @@
 {
-  "name": "personal",
+  "name": "grokbuild",
   "interface": {
-    "displayName": "Personal"
+    "displayName": "GrokBuild"
   },
   "plugins": [
     {
