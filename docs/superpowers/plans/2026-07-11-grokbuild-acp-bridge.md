@@ -8,8 +8,10 @@ The implementation writer is Luna Max. Sol High is the independent reviewer.
 Terra is not used. The coordinator records the reviewed documentation HEAD
 before implementation; no commit hash is assumed by this plan.
 
-Use the official ACP v1 schema commit
-71f3a052169a23ddfa77f5c4f3120c0f860e33ca for protocol fixtures and review.
+Use the official ACP v1 schema at commit
+[`71f3a052169a23ddfa77f5c4f3120c0f860e33ca`](https://github.com/agentclientprotocol/agent-client-protocol/commit/71f3a052169a23ddfa77f5c4f3120c0f860e33ca)
+for protocol fixtures and review: [`schema/v1/schema.json`](https://github.com/agentclientprotocol/agent-client-protocol/blob/71f3a052169a23ddfa77f5c4f3120c0f860e33ca/schema/v1/schema.json)
+and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-protocol/blob/71f3a052169a23ddfa77f5c4f3120c0f860e33ca/schema/v1/meta.json).
 
 ## Shared contract
 
@@ -339,7 +341,7 @@ after both searches and all tests pass.
 
 ## Gate 3 — packaging portability and optional native acceptance
 
-Gate 3 changes no product code. It consumes the Gate 2 commit and fresh Sol High review, runs focused offline checks, validates a fresh clone with the relative launcher, and verifies source/cache identity only when the host installer is available. Do not run live Grok by default.
+Gate 3 changes no product code. Its required portability/public-readiness input is the revision-bound Task 6 evidence report at `$HOME/Library/Application Support/grokbuild-subagent/runs/public-readiness-$EVIDENCE_SHA.md` from [`docs/superpowers/plans/2026-07-12-public-release-readiness.md`](2026-07-12-public-release-readiness.md), whose [Task 6 Step 5](2026-07-12-public-release-readiness.md#task-6-run-focused-readiness-verification-and-record-private-evidence) is the authoritative fresh-clone and conditional temporary `HOME`/`CODEX_HOME` source/cache identity proof. Gate 3 itself runs only the focused offline checks below against the current checkout; it does not repeat or claim to perform that proof. Do not run live Grok by default.
 
 ```text
 cd plugins/grokbuild-subagent

@@ -7,10 +7,14 @@ through another transport.
 
 ## Safe results and artifacts
 
-Results contain only a bounded `ACPCompletion`: stop reason, sanitized final
-message, fixed event summaries, and safe task changed paths. Tool titles,
-arguments, locations, raw input/output, prompts, session IDs, environment
-values, child frames, stderr, and secrets never cross MCP.
+Each MCP result has an outer `outcome` (`ok` or `error`) and typed `code`
+(`null` on success, a failure code on error). `result` is a nullable
+`ACPCompletion`: on success it contains the stop reason, sanitized final
+message, fixed event summaries, and safe task changed paths; on error it is
+`null`. `artifacts` is a nullable mapping whose values are safe absolute paths
+to the private run artifacts when a run directory exists. ACP child tool
+titles, arguments, locations, raw input/output, prompts, session IDs,
+environment values, child frames, and stderr never cross MCP.
 
 Private artifacts remain under:
 
@@ -49,7 +53,7 @@ python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
 ```
 
-These focused checks use the fake ACP peer and never invoke live Grok or require credentials. The remote macOS workflow runs the complete offline suite exactly once.
+These focused checks use the fake ACP peer and never invoke live Grok or require credentials. `tests.test_runner` includes a real macOS sandbox probe; in nested or restricted macOS sandboxes, `sandbox-exec` may fail with `sandbox_apply: Operation not permitted`. The authoritative execution environment for that check is an unrestricted macOS host/CI. The remote macOS workflow runs the complete unit suite once. Its `tests.test_docs` case invokes `mcp_smoke.py`, and the workflow invokes `mcp_smoke.py` once more as an explicit step, so smoke runs twice overall.
 
 ## Acceptance boundary
 
