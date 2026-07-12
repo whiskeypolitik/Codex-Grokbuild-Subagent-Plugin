@@ -56,7 +56,9 @@ not sandbox proof, and maps to `ACP_SANDBOX_ERROR`. Review always returns
 `changed_files: []` when the bytes match.
 
 Before prompt, `sandbox_pid.py` runs exactly three checks, in this order: (1)
-after spawn/PID capture, (2) after initialize+session/new, and (3) immediately before session/prompt.
+after the initialize response and before `session/new` (the child PID was
+captured at spawn), (2) after the `session/new` response, and (3) immediately
+before session/prompt.
 Every check
 binds the same live child PID and verifies that the canonical root is an
 allowed read target, the selected tracked probe file is readable, root
@@ -156,16 +158,16 @@ Transport requirements:
 - That cleanup path is universal. On a successful prompt response it never
   sends session/cancel: it closes child stdin, waits/reaps within the
   remaining host deadline, sends TERM to the process group if the child or a
-  descendant stays open, sends KILL if still needed, reaps, and joins the
-  stdout/stderr readers and descendant watchers. On every non-success outcome,
-  it sends session/cancel once when a session exists, waits for clipped
-  protocol grace, closes stdin, sends TERM, waits for clipped TERM grace,
-  sends KILL if needed, reaps, and joins the same readers/watchers. Every
-  wait, join, and signal uses only the original host deadline; no second clock
-  is opened.
+  descendant stays open, sends KILL if still needed, reaps, and joins the one
+  stderr reader thread. On every non-success outcome, it sends session/cancel
+  once when a session exists, waits for clipped protocol grace, closes stdin,
+  sends TERM, waits for clipped TERM grace, sends KILL if needed, reaps, and
+  joins that stderr reader thread. stdout is read synchronously by the caller;
+  descendants are handled through process-group signaling, not watcher
+  threads. Every wait, join, and signal uses only the original host deadline;
+  no second clock is opened.
 - stderr is drained concurrently and joins are bounded. Process-group
-  termination/reaping must leave no child descendant, open pipe, reader, or
-  watcher thread behind.
+  termination/reaping must leave no child descendant or open pipe behind.
 
 The child deadline is start+240 seconds and the host deadline is start+300
 seconds. No operation opens a second window; all grace and joins use remaining
@@ -222,10 +224,15 @@ Run artifacts stay under
 $HOME/Library/Application Support/grokbuild-subagent/runs. Each run directory
 is mode 0700; prompt.txt, transcript.ndjson, stderr.txt, provenance.json, and
 result.json are mode 0600. Only safe private artifact paths are returned.
-Raw frames, tool input/output, child output, environment values, secrets,
-session IDs, and thoughts never cross the MCP boundary. Public text and paths
-are UTF-8/control-safe and bounded (prompt 65536 bytes, final message 8192
-characters, 1024 event summaries, 1024 changed files).
+Raw frames, tool input/output, environment values, session IDs, and thoughts
+are not exposed directly through MCP. The result is a bounded semantic
+projection: `final_message` contains only text from `agent_message_chunk`
+content; fixed event labels/statuses and changed paths are emitted; and agent
+titles, arguments, locations, rawInput, rawOutput, and other update data are
+discarded. Public text and paths are UTF-8/control-safe and bounded (prompt
+65536 bytes, final message 8192 characters, 1024 event summaries, 1024
+changed files); public text validation rejects a small credential-marker list,
+which is a bounded guard rather than an absolute no-secrets guarantee.
 
 ## Recursion guard
 
