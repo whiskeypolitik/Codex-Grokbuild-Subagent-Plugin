@@ -74,8 +74,8 @@ spawn. The bridge never creates, cleans, or promotes either mode's worktree.
 ## ACP client
 
 acp.py is a small locked client, not a large protocol state machine. A lock,
-events, and one terminal-winner field coordinate the reader, dispatcher,
-cancellation, and close paths.
+events, and one terminal-winner field coordinate synchronous stdout reads, the
+one stderr reader thread, cancellation, and close paths.
 
 ~~~python
 class ACPTransport:
@@ -183,7 +183,7 @@ The result is a small JSON-safe object:
   "code": null,
   "result": {
     "stop_reason": "end_turn",
-    "final_message": "bounded sanitized text or null",
+    "final_message": "bounded agent_message_chunk text or null",
     "event_summaries": [
       {"kind": "tool_call", "status": "completed"}
     ],
@@ -224,15 +224,17 @@ Run artifacts stay under
 $HOME/Library/Application Support/grokbuild-subagent/runs. Each run directory
 is mode 0700; prompt.txt, transcript.ndjson, stderr.txt, provenance.json, and
 result.json are mode 0600. Only safe private artifact paths are returned.
-Raw frames, tool input/output, environment values, session IDs, and thoughts
+Raw frames, tool input/output, environment fields, session IDs, and thoughts
 are not exposed directly through MCP. The result is a bounded semantic
-projection: `final_message` contains only text from `agent_message_chunk`
+projection: `final_message` forwards only text from `agent_message_chunk`
 content; fixed event labels/statuses and changed paths are emitted; and agent
 titles, arguments, locations, rawInput, rawOutput, and other update data are
-discarded. Public text and paths are UTF-8/control-safe and bounded (prompt
-65536 bytes, final message 8192 characters, 1024 event summaries, 1024
-changed files); public text validation rejects a small credential-marker list,
-which is a bounded guard rather than an absolute no-secrets guarantee.
+discarded. Because the final text is forwarded rather than comprehensively
+redacted, Grok may repeat sensitive prompt, repository, or environment content.
+Public text and paths are UTF-8/control-safe and bounded (prompt 65536 bytes,
+final message 8192 characters, 1024 event summaries, 1024 changed files);
+public text validation rejects a small credential-marker list, which is a
+bounded guard rather than an absolute no-secrets guarantee.
 
 ## Recursion guard
 
@@ -251,8 +253,9 @@ Implementation has exactly three gates, detailed in the paired plan:
    production stays selected and the full suite remains green. Gate 1/2 tests
    and smoke must include a successful fake peer that deliberately keeps its
    stdin/stdout open after the prompt response and spawns a descendant that
-   stays open; the assertions require the process group, descendant, pipes,
-   and reader/watcher threads all gone after the call.
+   stays open; the assertions require the process group, descendant, and pipes
+   gone after the call, the one stderr reader thread joined, stdout read
+   synchronously, and no watcher threads created.
 2. Make one atomic production cutover, selecting ACP only and deleting the
    old command/parser/report/fake paths in that same commit.
 3. Verify portable packaging with focused launcher/metadata tests, policy, MCP smoke, plugin validation, and the remote macOS offline suite. No live Grok acceptance is required for this portability-only change. The earlier ACP Gate 3 live review/task exercise is ACP-cutover evidence, not a public-readiness gate. The independent implementation review must emit the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; native acceptance is authorized only for `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope. A portability-only diff records `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields are `NATIVE_DECISION: BLOCKED`.

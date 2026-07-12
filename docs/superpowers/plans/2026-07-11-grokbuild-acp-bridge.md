@@ -40,8 +40,9 @@ and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-
   seconds. Cleanup clips each five-second protocol and TERM grace to the
   remaining host time, then KILLs if necessary and reaps.
 - Artifacts are private mode-0700 directories and mode-0600 files. Public
-  results contain only bounded final text, fixed protocol-derived event
-  summaries, changed paths for task, and safe artifact paths.
+  results contain bounded `agent_message_chunk` text forwarded without
+  comprehensive redaction, fixed protocol-derived event summaries, changed
+  paths for task, and safe artifact paths.
 - Changed paths come only from bounded
   `git status --porcelain=v1 -z --untracked-files=all` after the task. Parse
   NUL-delimited paths safely; a rename may expose only its destination.
@@ -180,15 +181,17 @@ recording; malformed known frames and invalid update discriminators are typed
 The cleanup test matrix covers successful response, cancellation,
 disconnect, timeout, EOF, and dispatcher failure. The successful fake peer
 deliberately keeps stdin/stdout open after its prompt response and spawns a
-descendant; assert no process-group member, descendant, pipe, reader, or
-watcher thread survives. Non-success tests assert one cancel only when a
+descendant; assert no process-group member, descendant, or pipe survives and
+the one stderr reader thread is joined; stdout is read synchronously and no
+watcher threads are created. Non-success tests assert one cancel only when a
 session exists, clipped grace, close, TERM/KILL fallback, reap, and joins.
 
 Sandbox tests use stubs for the ctypes boundary. They cover exactly three
-checkpoints—after spawn/PID capture, after initialize+session/new, and
-immediately before session/prompt—and at each checkpoint assert same live PID,
-root read allowed, tracked probe-file read allowed, root create/write denied,
-and tracked probe-file write denied. They also cover canonical Git root,
+checkpoints—after the initialize response and before `session/new`, after the
+`session/new` response, and immediately before `session/prompt`—and at each
+checkpoint assert same live PID, root read allowed, tracked probe-file read
+allowed, root create/write denied, and tracked probe-file write denied. They
+also cover canonical Git root,
 deterministic tracked-file selection, non-Git/empty/no-file invalid roots,
 bounded status bytes, fail-open warning handling, missing/invalid SPI, invalid
 returns, and child exit. They do not pin host identity or release data.
@@ -260,19 +263,21 @@ runner.py must:
    and host deadlines from one monotonic start, and launch the exact ACP
    command/environment from the shared contract.
 3. Run ACP initialize/session/new/prompt/update, perform exactly three review
-   sandbox checks (after spawn/PID capture, after initialize+session/new, and
-   immediately before session/prompt), and map stop reasons to one public
-   completion. Each check verifies the same live PID, root/probe-file reads
-   allowed, and root create/write and probe-file write denied. Use one
-   lock/event ownership path for cancel, disconnect, timeout, close, and
-   reverse requests.
-4. Drain stdout and stderr with bounded readers. Use one universal cleanup
-   path: on success, do not send session/cancel; close stdin, wait/reap within
-   remaining host time, TERM/KILL the process group if the child or a
-   descendant stays open, reap, and join readers/watchers. On non-success,
-   send session/cancel once when a session exists, wait clipped protocol
-   grace, close stdin, TERM/KILL/reap, and join the same readers/watchers. No
-   operation extends start+300 or leaves a descendant, pipe, or thread.
+   sandbox checks (after the initialize response and before `session/new`,
+   after the `session/new` response, and immediately before
+   `session/prompt`), and map stop reasons to one public completion. Each
+   check verifies the same live PID, root/probe-file reads allowed, and root
+   create/write and probe-file write denied. Use one lock/event ownership path
+   for cancel, disconnect, timeout, close, and reverse requests.
+4. Read stdout synchronously in bounded chunks and drain stderr in one bounded
+   reader thread. Use one universal cleanup path: on success, do not send
+   session/cancel; close stdin, wait/reap within remaining host time, TERM/KILL
+   the process group if the child or a descendant stays open, reap, and join
+   the stderr reader thread. On non-success, send session/cancel once when a
+   session exists, wait clipped protocol grace, close stdin, TERM/KILL/reap,
+   and join that same stderr reader thread. Descendants are handled through
+   process-group signaling; no watcher threads are created. No operation
+   extends start+300 or leaves a descendant, pipe, or thread.
 5. For task, derive changed files from one post-run
    git status --porcelain=v1 -z --untracked-files=all. For review, compare
    the exact bounded porcelain-v1-z status bytes captured before spawn and
@@ -283,8 +288,9 @@ runner.py must:
    returns only `OUTPUT_OVERFLOW`, and prevents any partial public result.
 
 server.py keeps exactly two MCP tools and the inherited marker guard. It
-returns typed failures and never returns raw child frames, prompts, tool
-input/output, stderr, or secrets.
+returns typed failures and does not directly project raw child frames,
+prompts, tool input/output, stderr, or environment fields; forwarded final text
+may repeat sensitive content.
 
 ### Smoke, policy, documentation, and deletion
 
@@ -295,7 +301,8 @@ input/output, stderr, or secrets.
   the exactly-three sandbox probe checkpoints, and safe artifact paths. Its
   successful peer deliberately keeps stdin/stdout open and spawns a
   descendant after the prompt response; smoke asserts the process group,
-  descendant, pipes, and reader/watcher threads are gone. It also covers
+  descendant, and pipes are gone, the stderr reader thread is joined, stdout
+  is read synchronously, and no watcher threads are created. It also covers
   cancellation/disconnect/timeout cleanup.
 - check_plugin_policy.py parses source and exact tokenized argv. It rejects
   tool filters, capability-disabling flags, turn caps, and the removed

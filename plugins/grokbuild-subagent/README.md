@@ -9,12 +9,16 @@ through another transport.
 
 Each MCP result has an outer `outcome` (`ok` or `error`) and typed `code`
 (`null` on success, a failure code on error). `result` is a nullable
-`ACPCompletion`: on success it contains the stop reason, sanitized final
-message, fixed event summaries, and safe task changed paths; on error it is
-`null`. `artifacts` is a nullable mapping whose values are safe absolute paths
-to the private run artifacts when a run directory exists. ACP child tool
-titles, arguments, locations, raw input/output, prompts, session IDs,
-environment values, child frames, and stderr never cross MCP.
+`ACPCompletion`: on success it contains the stop reason, bounded final message
+forwarded from `agent_message_chunk` text, fixed event summaries, and safe task
+changed paths; on error it is `null`. `artifacts` is a nullable mapping whose
+values are safe absolute paths to the private run artifacts when a run
+directory exists. ACP child tool titles, arguments, locations, raw input/output,
+prompts, session IDs, child frames, and stderr are not directly projected
+through MCP. Inherited environment fields are also not directly projected, but
+forwarded final text may repeat sensitive prompt, repository, or environment
+content. Public text is bounded and rejects a short credential-marker list;
+this is not comprehensive redaction.
 
 Private artifacts remain under:
 
@@ -39,7 +43,7 @@ From a clean clone, run the root README update procedure: fetch and fast-forward
 
 Codex invokes `./scripts/launch_server.sh` with `cwd: .` and no Python arguments. The launcher accepts only an absolute `GROKBUILD_PYTHON`, then checks `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/usr/bin/python3`, and `PATH` `python3`; every candidate must be executable and report Python 3.10 or newer. It preserves cwd/environment and executes `python -m bridge.server`.
 
-`runner.py` resolves Grok only as `Path.home() / ".grok/bin/grok"` and launches `agent --no-leader --always-approve stdio` over ACP. It never searches `PATH` for Grok and accepts no Grok override. Review sets `GROK_SANDBOX=read-only`; task removes inherited `GROK_SANDBOX`; both set `GROKBUILD_SUBAGENT_CHILD=1`. The child deadline is 240 seconds and the host deadline is 300 seconds. The existing ACP bounds, deadlines, cleanup, failure codes, safe projection, artifact permissions, three sandbox checks, and approval modes are unchanged.
+`runner.py` resolves Grok only as `Path.home() / ".grok/bin/grok"` and launches `agent --no-leader --always-approve stdio` over ACP. It never searches `PATH` for Grok and accepts no Grok override. Review sets `GROK_SANDBOX=read-only`; task removes inherited `GROK_SANDBOX`; both set `GROKBUILD_SUBAGENT_CHILD=1`. The child deadline is 240 seconds and the host deadline is 300 seconds. The existing ACP bounds, deadlines, cleanup, failure codes, bounded projection, artifact permissions, three sandbox checks, and approval modes are unchanged.
 
 Task requires a clean linked worktree immediately before spawn.
 
