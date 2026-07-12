@@ -30,7 +30,7 @@ from .contracts import (
 )
 
 
-GROK_BIN = Path("/Users/andrewgordon/.grok/bin/grok")
+GROK_BIN = Path.home() / ".grok/bin/grok"
 ACP_COMMAND = [str(GROK_BIN), "agent", "--no-leader", "--always-approve", "stdio"]
 MCP_TOOL_TIMEOUT_SEC = 300
 DEFAULT_WALL_TIMEOUT_SEC = 240

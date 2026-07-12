@@ -2,8 +2,7 @@
 
 This plan implements the paired ACP design in exactly three gates. It is
 TDD-oriented, keeps the production bridge unchanged until the cutover, and
-uses only the standard-library Python at
-/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent.
+uses the plugin-local POSIX launcher and Python 3.10+ standard-library code.
 
 The implementation writer is Luna Max. Sol High is the independent reviewer.
 Terra is not used. The coordinator records the reviewed documentation HEAD
@@ -21,8 +20,7 @@ Use the official ACP v1 schema commit
   approval metadata remains review=approve (zero outer prompts) and
   task=prompt (one outer approval). The task child is launched with
   --always-approve.
-- The child command is
-  /Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio.
+- The child command is `str(Path.home() / ".grok/bin/grok") agent --no-leader --always-approve stdio`.
   Review sets GROK_SANDBOX=read-only; task removes inherited GROK_SANDBOX.
   Both pass GROKBUILD_SUBAGENT_CHILD=1 only in the child environment overlay.
   No tool filters, capability disablers, or turn cap are added.
@@ -125,8 +123,8 @@ Commit boundary: feat: add isolated ACP client and sandbox probe.
 1. Add the focused tests and fake peer in the Gate 1 ownership list. Run:
 
 ~~~text
-cd /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
+cd plugins/grokbuild-subagent
+python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
 ~~~
 
 The RED run must fail on assertions or missing owned modules; the current
@@ -202,15 +200,15 @@ termination/reap, discarded partial bytes, and no partial public result.
    successful prompt whose peer and descendant stay open until cleanup. It
    emits no old report format.
 
-4. Run the focused tests again, then the complete current suite:
+4. Run the focused tests again and the diff check:
 
 ~~~text
-/opt/homebrew/bin/python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
-/opt/homebrew/bin/python3 -m unittest discover -s tests -v
+cd plugins/grokbuild-subagent
+python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
 git diff --check
 ~~~
 
-Expected result: both test commands exit 0 with OK, no hanging child/thread
+Expected result: the focused tests exit 0 with OK, no hanging child/thread
 remains, and diff-check is clean. Commit only the five Gate 1 paths. The
 production server, contracts, runner, smoke, policy, README, metadata, and
 old fake peer remain untouched and still use the pre-cutover behavior.
@@ -319,126 +317,49 @@ input/output, stderr, or secrets.
 
 ### Gate 2 verification
 
-Run from the plugin directory:
+Run from the repository root:
 
 ~~~text
-/opt/homebrew/bin/python3 -m unittest discover -s tests -v
-/opt/homebrew/bin/python3 -m unittest -v tests.test_docs tests.test_plugin_metadata
-/opt/homebrew/bin/python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
-/opt/homebrew/bin/python3 scripts/mcp_smoke.py
+cd plugins/grokbuild-subagent
+python3 -m unittest -v tests.test_acp tests.test_sandbox_pid tests.test_contracts tests.test_runner tests.test_server
+python3 -m unittest -v tests.test_docs tests.test_plugin_metadata
+python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
+python3 scripts/mcp_smoke.py
+python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
 ~~~
 
-Expected result: every test exits 0 with OK, policy prints PASS, smoke
-completes with safe artifacts, and diff-check has no output. The full suite
-must include the pre-cutover baseline (82 tests before new tests) and have no
-orphan process or thread. Then search source for removed command/report
+Expected result: every focused test exits 0 with OK, policy prints PASS, smoke
+completes with safe artifacts, and diff-check has no output. The focused tests
+must have no orphan process or thread. Then search source for removed command/report
 symbols, placeholders, or a second transport and search for the retained ACP
 command, environment markers, session/prompt, and session/cancel. The
 removed-symbol search must be empty. Commit the complete atomic cutover only
 after both searches and all tests pass.
 
-## Gate 3 — install and live acceptance
+## Gate 3 — packaging portability and optional native acceptance
 
-Gate 3 changes no product code. It starts only after the Gate 2 commit and a
-fresh Sol High review of the actual diff.
+Gate 3 changes no product code. It consumes the Gate 2 commit and fresh Sol High review, runs focused offline checks, validates a fresh clone with the relative launcher, and verifies source/cache identity only when the host installer is available. Do not run live Grok by default.
 
-### Install/reinstall
-
-Run the offline checks from Gate 2, then:
-
-~~~text
-/Applications/ChatGPT.app/Contents/Resources/codex plugin marketplace add /Users/andrewgordon/Projects/grok-codex-plugin
-MARKETPLACE_NAME="$(/opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/read_marketplace_name.py --marketplace-path /Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json)"
-/Applications/ChatGPT.app/Contents/Resources/codex plugin add "grokbuild-subagent@$MARKETPLACE_NAME"
-~~~
-
-From /Users/andrewgordon/Projects/grok-codex-plugin and one unrelated
-repository root, verify the installed source, MCP command, exact tools,
-startup timeout 30, tool timeout 300, and source approval modes. Re-run the
-same add command after the cachebuster changes and start a new host thread.
-
-### Operator fixture
-
-The operator, not the plugin, creates these clean linked-worktree paths after
-confirming they do not exist:
-
-~~~text
-test ! -e /Users/andrewgordon/Projects/grokbuild-acp-live-primary
-test ! -e /Users/andrewgordon/Projects/grokbuild-acp-live-linked
-mkdir /Users/andrewgordon/Projects/grokbuild-acp-live-primary
-git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary init --initial-branch=main
-printf 'VALUE=before\n' > /Users/andrewgordon/Projects/grokbuild-acp-live-primary/target.txt
-printf '%s\n' 'from pathlib import Path' 'first = Path(__file__).with_name("target.txt").read_text(encoding="utf-8").splitlines()[0]' 'assert first == "VALUE=after", first' 'print("verify: PASS")' > /Users/andrewgordon/Projects/grokbuild-acp-live-primary/verify.py
-git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary add target.txt verify.py
-git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary -c user.name=ACP-Live-Fixture -c user.email=acp-live-fixture@example.invalid commit -m 'seed ACP live fixture'
-git -C /Users/andrewgordon/Projects/grokbuild-acp-live-primary worktree add --detach /Users/andrewgordon/Projects/grokbuild-acp-live-linked HEAD
-test -z "$(git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked status --porcelain=v1 -z --untracked-files=all)"
-~~~
-
-The operator owns cleanup and keeps both roots until review is complete.
-
-### Normal live calls
-
-Run one review on an existing operator-owned Git worktree top level outside
-the writable exceptions; it must contain at least one tracked regular file.
-Record its exact bounded porcelain-v1-z status bytes before and after and
-require `changed_files=[]`. Then run one task on the linked fixture. Record
-only one private Markdown acceptance report and the normal private run
-artifacts. Manually record the observed counts: review approvals=0 and task
-approvals=1. If the host does not visibly show the task approval before spawn,
-mark acceptance BLOCKED; do not infer it from child flags or ACP permission
-messages.
-
-Use this exact task prompt:
-
-~~~text
-Inspect target.txt and verify.py. Use shell to change only the first line of target.txt to VALUE=after. Run /opt/homebrew/bin/python3 /Users/andrewgordon/Projects/grokbuild-acp-live-linked/verify.py. Return the result through structured ACP completion; do not emit a prose schema.
-~~~
-
-After the task, run:
-
-~~~text
-/opt/homebrew/bin/python3 /Users/andrewgordon/Projects/grokbuild-acp-live-linked/verify.py
-git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked status --porcelain=v1 -z --untracked-files=all
-git -C /Users/andrewgordon/Projects/grokbuild-acp-live-linked diff --name-only --
-~~~
-
-Expected output is verify: PASS and exactly target.txt as the linked
-worktree change. Confirm verify.py and the primary checkout are unchanged.
-The report records commands, observed approval counts, public result shape,
-safe artifact paths, and any concern. It does not contain raw frames,
-prompts, child output, secrets, or an approval event schema.
-
-### Gate 3 final commands
-
-~~~text
-cd /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
-/opt/homebrew/bin/python3 -m unittest discover -s tests -v
-/opt/homebrew/bin/python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
-/opt/homebrew/bin/python3 scripts/mcp_smoke.py
+```text
+cd plugins/grokbuild-subagent
+python3 -m unittest -v tests.test_docs tests.test_plugin_metadata tests.test_launcher tests.test_runner
+python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
+python3 scripts/mcp_smoke.py
+python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
 git status --short --branch
-~~~
+```
 
-Expected result: all checks pass, the private report is complete, the plugin
-tree is clean except for intentional documentation commits, and neither the
-primary checkout nor the old TPS tree changed. No additional implementation
-is authorized unless a real defect is found.
+The earlier ACP Gate 3 live review/task exercise remains ACP-cutover evidence, not a public-readiness gate. The independent implementation reviewer must use the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; only `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope may produce `NATIVE_DECISION: ALLOWED`. A portability-only diff produces `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields produce `NATIVE_DECISION: BLOCKED`.
 
 ## Cross-document self-review
 
-Before each documentation or implementation handoff, compare the design and
-plan for matching command, environment, deadlines, failure codes, result
-fields, changed-file rule, recursion guard, and gate ownership. Run:
+Before each documentation or implementation handoff, compare the exact eight-document set (`AGENTS.md`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, active ACP design, active ACP plan, and plugin README) plus the approved public-readiness design and retained ACP contracts. Then run:
 
 ~~~text
-diff -u docs/superpowers/specs/2026-07-11-grokbuild-acp-bridge-design.md docs/superpowers/plans/2026-07-11-grokbuild-acp-bridge.md >/private/tmp/grokbuild-acp-design-plan.diff || true
 git diff --check
 git status --short --branch
 ~~~
 
-The diff is for review only; the documents do not need identical prose.
-Reject placeholders, contradictory approval counts, stale command/report
-paths, claims of host proof that was not observed, or any second production
-transport before the next gate.
+Reject stale active paths, contradictory approvals, unobserved host claims, placeholders, and a second transport. The active ACP plan must contain no `/Users/`, `/home/andrew`, or `/Applications/ChatGPT.app` after these replacements; the approved `/opt/homebrew/bin/python3` candidate remains valid documentation.

@@ -7,8 +7,7 @@ exchange is a typed error and is never retried through another transport.
 
 ## Product boundary
 
-- Production uses /opt/homebrew/bin/python3 and the Python standard library
-  only.
+- Production starts through the plugin-local POSIX launcher `./scripts/launch_server.sh`, which selects executable Python 3.10+ in the exact order `GROKBUILD_PYTHON`, `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/usr/bin/python3`, then `PATH` `python3`; production code imports only the Python standard library.
 - The public MCP surface is exactly grok_review and grok_task.
 - Every MCP call starts one fresh Grok child and one fresh ACP session.
 - grok_review has zero outer approval prompts. grok_task has exactly one outer
@@ -28,15 +27,11 @@ prompt, tool-call, cancellation, and transport guidance.
 
 ## Launch and safety
 
-Both modes run this command with shell=False, cwd=canonical_root,
-stdin/stdout/stderr pipes, and start_new_session=True:
+The plugin-local `.mcp.json` invokes `./scripts/launch_server.sh` with `cwd: .` and no machine-specific Python arguments. The launcher preserves cwd and inherited environment, reads only an optional absolute `GROKBUILD_PYTHON`, checks the exact Python candidate order above, fails before MCP startup with a concise nonzero stderr message when no candidate is compatible, and executes `python -m bridge.server` with `exec`.
 
-~~~text
-/Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio
-~~~
+Both modes run `str(Path.home() / ".grok/bin/grok") agent --no-leader --always-approve stdio` with `shell=False`, `cwd=canonical_root`, stdio pipes, and `start_new_session=True`. The prompt is sent over ACP, not as a command-line argument. `runner.py` never searches `PATH` for Grok and accepts no Grok override.
 
-The prompt is sent over ACP, not as a command-line argument. The child
-environment is an overlay of the host environment:
+The child environment is an overlay of the host environment:
 
 - Review sets GROK_SANDBOX=read-only.
 - Task removes any inherited GROK_SANDBOX after the one outer approval.
@@ -253,12 +248,9 @@ Implementation has exactly three gates, detailed in the paired plan:
    and reader/watcher threads all gone after the call.
 2. Make one atomic production cutover, selecting ACP only and deleting the
    old command/parser/report/fake paths in that same commit.
-3. Reinstall and run normal live review/task acceptance. Keep one private
-   Markdown report plus the normal run artifacts. Manually record observed
-   review approvals=0 and task approvals=1; if the host does not visibly show
-   the task approval, report BLOCKED rather than infer it.
+3. Verify portable packaging with focused launcher/metadata tests, policy, MCP smoke, plugin validation, and the remote macOS offline suite. No live Grok acceptance is required for this portability-only change. The earlier ACP Gate 3 live review/task exercise is ACP-cutover evidence, not a public-readiness gate. The independent implementation review must emit the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; native acceptance is authorized only for `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope. A portability-only diff records `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields are `NATIVE_DECISION: BLOCKED`.
 
-Live task uses an operator-created clean linked-worktree fixture. The task
+ACP-cutover evidence (non-mandatory for this portability slice): Live task uses an operator-created clean linked-worktree fixture. The task
 changes only target.txt, runs verify.py, and the operator checks the result.
 The plugin never creates or cleans that fixture. No additional product code is
 added unless live acceptance exposes a real defect.

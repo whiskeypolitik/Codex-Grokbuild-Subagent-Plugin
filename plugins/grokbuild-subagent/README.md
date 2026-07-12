@@ -5,40 +5,6 @@ surface is exactly `grok_review` and `grok_task`. Both calls create one fresh
 Grok child and one ACP v1 session; an ACP failure is typed and never retried
 through another transport.
 
-## Runtime contract
-
-Production uses `/opt/homebrew/bin/python3` and the standard library only. The
-child command is exactly:
-
-```text
-/Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio
-```
-
-The command runs with `shell=False`, the canonical Git worktree as `cwd`,
-stdin/stdout/stderr pipes, and a new process group. The prompt travels over
-ACP. Grok keeps its complete normal capability surface; the bridge adds no
-tool filters, capability disablers, hooks, or internal turn cap.
-
-`grok_review` has source approval mode `approve` (zero outer approvals) and
-sets `GROK_SANDBOX=read-only`. `grok_task` has source approval mode `prompt`
-(one outer approval), removes any inherited `GROK_SANDBOX`, and keeps the
-child's `--always-approve` behavior. Both child environments set
-`GROKBUILD_SUBAGENT_CHILD=1`; the parent environment is unchanged.
-
-Review requires the canonical top level of an existing Git worktree. One
-bounded `git ls-files -z --cached` inventory selects the first existing regular
-tracked probe file by raw path bytes. Exactly three checks bind the same child
-PID: after spawn, after `session/new`, and immediately before `session/prompt`.
-Each check verifies root and probe reads are allowed and root/probe writes are
-denied. Review compares bounded porcelain status bytes before spawn and after
-cleanup. Task requires a clean linked worktree immediately before spawn and
-derives changed paths from one bounded post-run status.
-
-The child deadline is 240 seconds and the host deadline is 300 seconds. One
-cleanup path closes stdin, sends at most one ACP cancel on failures, terminates
-the process group with TERM/KILL as needed, reaps descendants, and joins all
-readers before the original host deadline.
-
 ## Safe results and artifacts
 
 Results contain only a bounded `ACPCompletion`: stop reason, sanitized final
@@ -57,38 +23,34 @@ Run directories are mode `0700`; `prompt.txt`, `transcript.ndjson`,
 inherited child marker blocks recursive bridge startup with `ACP_POLICY_ERROR`
 and exit 78 before stdin is read.
 
-## Offline Gate 2 checks
+## Installation
 
-Run from this plugin directory:
+From a clone, set `REPO_ROOT` to the clone root and register the local `grokbuild` marketplace with `codex plugin marketplace add "$REPO_ROOT"`; install `grokbuild-subagent` by following the root [README](../../README.md). Start a new Codex task after installation or a cachebuster update.
+
+## Update
+
+From a clean clone, run the root README update procedure: fetch and fast-forward `origin/main`, reinstall with `codex plugin add`, and start a new task. End users do not run `update_plugin_cachebuster.py` or commit a tracked manifest change; an upstream packaging change supplies any new cachebuster. Keep the marketplace name `grokbuild` and plugin name `grokbuild-subagent` unchanged.
+
+## Runtime contract
+
+Codex invokes `./scripts/launch_server.sh` with `cwd: .` and no Python arguments. The launcher accepts only an absolute `GROKBUILD_PYTHON`, then checks `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/usr/bin/python3`, and `PATH` `python3`; every candidate must be executable and report Python 3.10 or newer. It preserves cwd/environment and executes `python -m bridge.server`.
+
+`runner.py` resolves Grok only as `Path.home() / ".grok/bin/grok"` and launches `agent --no-leader --always-approve stdio` over ACP. It never searches `PATH` for Grok and accepts no Grok override. Review sets `GROK_SANDBOX=read-only`; task removes inherited `GROK_SANDBOX`; both set `GROKBUILD_SUBAGENT_CHILD=1`. The child deadline is 240 seconds and the host deadline is 300 seconds. The existing ACP bounds, deadlines, cleanup, failure codes, safe projection, artifact permissions, three sandbox checks, and approval modes are unchanged.
+
+Task requires a clean linked worktree immediately before spawn.
+
+## Offline verification
 
 ```bash
-/opt/homebrew/bin/python3 -m unittest discover -s tests -v
-/opt/homebrew/bin/python3 -m unittest -v tests.test_docs tests.test_plugin_metadata
-/opt/homebrew/bin/python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
-/opt/homebrew/bin/python3 scripts/mcp_smoke.py
+python3 -m unittest -v tests.test_docs tests.test_plugin_metadata tests.test_launcher tests.test_runner
+python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
+python3 scripts/mcp_smoke.py
+python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
 ```
 
-The fake ACP peer keeps both pipes open after a successful response and spawns
-a descendant. Smoke and unit tests assert that the process group, descendant,
-pipes, and reader/watcher threads are gone. No live Grok call is made by these
-checks.
+These focused checks use the fake ACP peer and never invoke live Grok or require credentials. The remote macOS workflow runs the complete offline suite exactly once.
 
-## Installation and acceptance gates
+## Acceptance boundary
 
-Install the repository marketplace and plugin with the host's normal plugin
-commands, then start a new host thread after a cachebuster update:
-
-```bash
-/Applications/ChatGPT.app/Contents/Resources/codex plugin marketplace add /Users/andrewgordon/Projects/grok-codex-plugin
-/opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py /Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent
-MARKETPLACE_NAME="$(/opt/homebrew/bin/python3 /Users/andrewgordon/.codex/skills/.system/plugin-creator/scripts/read_marketplace_name.py --marketplace-path /Users/andrewgordon/Projects/grok-codex-plugin/.agents/plugins/marketplace.json)"
-/Applications/ChatGPT.app/Contents/Resources/codex plugin add "grokbuild-subagent@$MARKETPLACE_NAME"
-```
-
-Gate 1 is
-the isolated ACP client and sandbox probe. Gate 2 is this single atomic
-production cutover. Gate 3 reinstalls the plugin and performs operator-owned
-live review/task acceptance in a clean linked-worktree fixture. Gate 3 records
-review approvals `0` and task approvals `1`; if the task approval is not
-visible, acceptance is `BLOCKED` rather than inferred.
+Gate 1, Gate 2, and Gate 3 remain ACP-cutover terminology. Gate 3 packaging validation is not a live acceptance gate; record `BLOCKED` when a required external host or approval observation is absent. The implementation review must use `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION`; a portability-only diff records `RUNTIME_SEMANTIC_CHANGE: NO`, `PORTABILITY_ONLY: YES`, `SEMANTIC_CATEGORIES: NONE`, and `NATIVE_DECISION: NOT_RUN`. Only `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope can produce `NATIVE_DECISION: ALLOWED`; missing or ambiguous fields are `NATIVE_DECISION: BLOCKED`.

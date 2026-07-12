@@ -84,9 +84,13 @@ class RunnerTests(unittest.TestCase):
         return False
 
     def test_exact_acp_command_and_no_old_argv(self) -> None:
-        self.assertEqual(runner.ACP_COMMAND, ["/Users/andrewgordon/.grok/bin/grok", "agent", "--no-leader", "--always-approve", "stdio"])
+        grok = Path.home() / ".grok/bin/grok"
+        self.assertEqual(runner.GROK_BIN, grok)
+        self.assertEqual(runner.ACP_COMMAND, [str(grok), "agent", "--no-leader", "--always-approve", "stdio"])
         self.assertNotIn("--prompt-file", runner.ACP_COMMAND)
         self.assertNotIn("--output-format", runner.ACP_COMMAND)
+        source = Path(runner.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("/Users/andrewgordon/.grok/bin/grok", source)
 
     def test_review_root_is_canonical_git_top_and_selects_probe(self) -> None:
         self.assertEqual(runner.validate_review_root(self.root), self.root.resolve())
