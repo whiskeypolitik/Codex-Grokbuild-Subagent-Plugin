@@ -222,8 +222,11 @@ class ACPClientTests(unittest.TestCase):
         with self.assertRaises(self.acp.ACPError) as raised:
             self.client(process, transport).run("inspect target")
         self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
-        frames = [json.loads(line) for line in self.frames.read_text(encoding="utf-8").splitlines()]
-        errors = [frame for frame in frames if frame.get("id") == "reverse-1"]
+        # The client raises immediately after sending the response; inspect
+        # the transport-owned transcript rather than racing the fixture's
+        # post-response record before process cleanup.
+        frames = [json.loads(line) for line in transport.transcript.splitlines()]
+        errors = [frame for frame in frames if frame.get("id") == "reverse-1" and "error" in frame]
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0]["jsonrpc"], "2.0")
         self.assertIn("error", errors[0])
