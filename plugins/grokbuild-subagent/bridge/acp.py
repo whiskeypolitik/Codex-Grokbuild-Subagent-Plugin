@@ -1045,13 +1045,14 @@ class ACPClient:
         # peer can consume session/cancel and finish its own response. Keep
         # stdin open for that window so the peer observes cancellation.
         if has_session:
-            # Keep a small slice of the original host deadline for TERM/KILL
-            # after protocol grace.  The normal 300-second host window still
-            # receives the full five-second protocol grace.
+            # Keep a slice of the host deadline for TERM/KILL after protocol
+            # grace.  The normal 300-second host window still receives the
+            # full five-second protocol grace; tighter host budgets skip the
+            # grace rather than overrunning the caller's deadline.
             remaining = _remaining(self.deadline)
             grace_seconds = min(
                 PROTOCOL_GRACE_SECONDS,
-                max(0.25, remaining - TERM_GRACE_SECONDS),
+                max(0.0, remaining - TERM_GRACE_SECONDS),
             )
             grace_until = min(self.deadline, time.monotonic() + grace_seconds)
             while process.poll() is None and time.monotonic() < grace_until:
