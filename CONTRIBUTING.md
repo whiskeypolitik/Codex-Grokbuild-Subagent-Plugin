@@ -20,7 +20,7 @@ python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
 ```
 
-`tests.test_runner` includes a real `sandbox-exec` probe. `sandbox_apply: Operation not permitted` under a nested or restricted macOS sandbox is an environmental `BLOCKED` result, not PASS or FAIL; an unrestricted macOS host or CI run is authoritative.
+`tests.test_runner` includes a real `sandbox-exec` probe. When `sandbox_apply: Operation not permitted` under a nested or restricted macOS sandbox is the isolated failing check, the focused result is environmental `BLOCKED`, not PASS or FAIL; an unrestricted macOS host or CI run is authoritative. Any concurrent or other completed non-sandbox failure remains `FAIL`.
 
 Focused local checks must not invoke live Grok or require credentials.
 

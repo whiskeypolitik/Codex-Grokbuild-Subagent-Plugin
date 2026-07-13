@@ -381,14 +381,16 @@ python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
 python3 scripts/mcp_smoke.py
 python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
-git status --short --branch
+test -z "$(git status --porcelain=v1 --untracked-files=all)"
 ```
 
 Gate 3 passes only when the bound evidence report is accepted and every
-focused command above succeeds. If `tests.test_runner` reports
-`sandbox_apply: Operation not permitted` under a restricted nested sandbox,
-classify that result as environmental `BLOCKED`; an unrestricted macOS host or
-CI is authoritative.
+focused command above succeeds, including an empty index/worktree porcelain
+status for the current `$EVIDENCE_SHA`. If `tests.test_runner` reports
+`sandbox_apply: Operation not permitted` under a restricted nested sandbox and
+that is the isolated failing check, classify the result as environmental
+`BLOCKED`; an unrestricted macOS host or CI is authoritative. Any concurrent or
+other completed focused-check failure remains `FAIL`.
 
 The earlier ACP Gate 3 live review/task exercise remains ACP-cutover evidence, not a public-readiness gate. The independent implementation reviewer must use the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; only `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope may produce `NATIVE_DECISION: ALLOWED`. A portability-only diff produces `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields produce `NATIVE_DECISION: BLOCKED`.
 
