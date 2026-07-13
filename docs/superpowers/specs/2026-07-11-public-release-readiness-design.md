@@ -208,9 +208,11 @@ public gate; unrelated local full-suite reruns are not required.
 - The launcher passes no secrets on argv and logs no environment values.
 - Review remains read-only and outer-approval-free.
 - Task retains one outer approval and the child's normal capabilities.
-- Private prompts, transcripts, stderr, provenance, and results remain below
-  `$HOME/Library/Application Support/grokbuild-subagent/runs` with private
-  modes; only safe artifact paths cross the MCP boundary.
+- Private artifact files for prompts, transcripts, stderr, provenance, and
+  results remain below `$HOME/Library/Application Support/grokbuild-subagent/runs`
+  with private modes. Bounded structured result fields and safe artifact paths
+  cross MCP; `final_message` may repeat sensitive prompt, repository, or
+  environment content and is not comprehensively redacted.
 
 ## Testing and acceptance
 

@@ -212,6 +212,10 @@ The result is a small JSON-safe object:
 }
 ~~~
 
+The `artifacts` mapping is intentionally abbreviated in this example; a
+successful result returns safe paths for `run_dir`, `prompt`, `transcript`,
+`stderr`, `provenance`, and `result`.
+
 Event kinds are agent_message, tool_call, tool_update, and plan. Statuses are
 pending, in_progress, completed, failed, and unknown. Labels are fixed
 protocol-derived strings; agent-controlled titles and arguments never appear.

@@ -19,7 +19,7 @@
 - Review remains read-only with zero outer approvals; task retains one outer approval, the workspace sandbox, and Grok's complete normal capability surface after approval.
 - Do not change ACP schema/semantics, bounds, deadlines, failure codes, sandbox probes, approval behavior, cleanup, recursion guard, worktree rules, result projection, private artifact permissions, or child flags. Do not add telemetry, network calls, runtime dependencies, tool filters, capability-disabling flags, internal turn caps, automatic worktrees, or speculative hardening.
 - Production bridge code imports only the Python standard library. Validation-only tooling is repository-local and standard-library-only.
-- Private prompts, transcripts, stderr, provenance, and results remain under `$HOME/Library/Application Support/grokbuild-subagent/runs`; raw child output, secrets, prompts, frames, session IDs, and environment values never cross MCP.
+- Private artifact files for prompts, transcripts, stderr, provenance, and results remain under `$HOME/Library/Application Support/grokbuild-subagent/runs`; raw child output, prompts, frames, tool input/output, stderr, session IDs, and environment values are not directly projected. Bounded `final_message` text may repeat sensitive prompt, repository, or environment content and is not comprehensively redacted.
 - The 2026-07-10 design and plan remain unchanged historical records. Task 1 updates every active launch/path/acceptance mirror before the first functional portability commit; no later functional task may begin while `AGENTS.md`, the active ACP design/plan, or the plugin README contradicts the approved public-readiness design.
 - Behavioral launcher/runner changes use TDD with real public subprocess inputs; do not invent a production-only test selector or fake launcher seam.
 - Local verification is focused only. The remote macOS workflow may run the complete offline suite once as the public gate; no redundant local full-suite rerun is required.
@@ -1168,10 +1168,12 @@ EVIDENCE_SHA=$(git rev-parse --verify HEAD^{commit})
 BASELINE_FILE="$RUN_ROOT/public-readiness-baseline.txt"
 STATE_FILE="$RUN_ROOT/public-readiness-state-$EVIDENCE_SHA.json"
 REVISION_FILE="$RUN_ROOT/public-readiness-revisions-$EVIDENCE_SHA.txt"
+FOCUSED_LOG="$RUN_ROOT/public-readiness-focused-$EVIDENCE_SHA.log"
 umask 077
 mkdir -p "$RUN_ROOT"
 chmod 700 "$RUN_ROOT"
 test ! -e "$STATE_FILE"
+test ! -e "$FOCUSED_LOG"
 record_state() {
   python3 - "$STATE_FILE" "$1" "$2" <<'PY'
 import json
@@ -1212,18 +1214,29 @@ chmod 600 "$REVISION_FILE"
 if test "$REVISION_OK" -eq 1; then record_state revision_integrity PASS; else record_state revision_integrity BLOCKED; fi
 run_focused() {
   (
-    cd "$REPO_ROOT/plugins/grokbuild-subagent"
-    python3 -m unittest -v tests.test_launcher tests.test_runner tests.test_plugin_metadata tests.test_docs tests.test_public_docs tests.test_repo_validator
-    python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
-    python3 scripts/mcp_smoke.py
-    python3 ../../.github/scripts/validate_plugin.py .
+    cd "$REPO_ROOT/plugins/grokbuild-subagent" &&
+    python3 -m unittest -v tests.test_launcher tests.test_runner tests.test_plugin_metadata tests.test_docs tests.test_public_docs tests.test_repo_validator &&
+    python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json &&
+    python3 scripts/mcp_smoke.py &&
+    python3 ../../.github/scripts/validate_plugin.py . &&
     git diff --check
   )
 }
-if run_focused; then record_state focused_local PASS; else record_state focused_local FAIL; fi
+if run_focused >"$FOCUSED_LOG" 2>&1; then
+  cat "$FOCUSED_LOG"
+  record_state focused_local PASS
+else
+  cat "$FOCUSED_LOG"
+  if rg -Fq 'sandbox_apply: Operation not permitted' "$FOCUSED_LOG"; then
+    record_state focused_local BLOCKED
+  else
+    record_state focused_local FAIL
+  fi
+fi
+chmod 600 "$FOCUSED_LOG"
 ```
 
-The baseline is the pre-Task-1 commit captured before any source edit. Missing, equal, non-ancestor, dirty, or reused revision state is BLOCKED; never substitute origin/main. Do not run unittest discover locally. The complete suite runs exactly once in remote CI. A failed focused command records FAIL and cannot become PASS.
+The baseline is the pre-Task-1 commit captured before any source edit. Missing, equal, non-ancestor, dirty, or reused revision state is BLOCKED; never substitute origin/main. Do not run unittest discover locally. The complete suite runs exactly once in remote CI. The exact `sandbox_apply: Operation not permitted` failure under a restricted nested macOS sandbox is environmental BLOCKED, not PASS or FAIL; an unrestricted macOS host or remote macOS CI result is authoritative. Any other completed focused failure records FAIL and cannot become PASS.
 
 - [ ] **Step 2: Verify active-path hygiene and historical retention.** Use a single no-output search and two explicit history checks:
 
