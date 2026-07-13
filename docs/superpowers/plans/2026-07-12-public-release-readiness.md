@@ -413,7 +413,7 @@ Replace the entire active ACP-plan `## Gate 3` section through its final command
 ````markdown
 ## Gate 3 — packaging portability and optional native acceptance
 
-Gate 3 changes no product code. It consumes the Gate 2 commit and fresh Sol High review, runs focused offline checks, validates a fresh clone with the relative launcher, and verifies source/cache identity only when the host installer is available. Do not run live Grok by default.
+Gate 3 changes no product code. Its required input is the revision-bound Task 6 evidence report at `$HOME/Library/Application Support/grokbuild-subagent/runs/public-readiness-$EVIDENCE_SHA.md`. Bind `$EVIDENCE_SHA` to the current `git rev-parse --verify HEAD^{commit}`: the filename and embedded `evidence_sha` must match that HEAD, the report must contain `status: READY`, and its mode must be `0600`; otherwise Gate 3 is not ready. Gate 3 runs only the focused offline checks below against the same current checkout. Do not run live Grok by default.
 
 ```text
 cd plugins/grokbuild-subagent
@@ -422,8 +422,12 @@ python3 scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
 python3 scripts/mcp_smoke.py
 python3 ../../.github/scripts/validate_plugin.py .
 git diff --check
-git status --short --branch
+test -z "$(git status --porcelain=v1 --untracked-files=all)"
 ```
+
+Gate 3 passes only when the bound evidence report is accepted and every focused
+command above succeeds, including empty index/worktree porcelain status for the
+current `$EVIDENCE_SHA`.
 
 The earlier ACP Gate 3 live review/task exercise remains ACP-cutover evidence, not a public-readiness gate. The independent implementation reviewer must use the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; only `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope may produce `NATIVE_DECISION: ALLOWED`. A portability-only diff produces `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields produce `NATIVE_DECISION: BLOCKED`.
 ````
@@ -1227,7 +1231,9 @@ if run_focused >"$FOCUSED_LOG" 2>&1; then
   record_state focused_local PASS
 else
   cat "$FOCUSED_LOG"
-  if rg -Fq 'sandbox_apply: Operation not permitted' "$FOCUSED_LOG"; then
+  FAILURE_BLOCKS=$(awk '/^(FAIL|ERROR): / { count++ } END { print count + 0 }' "$FOCUSED_LOG")
+  if rg -Fq 'sandbox_apply: Operation not permitted' "$FOCUSED_LOG" \
+    && test "$FAILURE_BLOCKS" -eq 1; then
     record_state focused_local BLOCKED
   else
     record_state focused_local FAIL
@@ -1236,7 +1242,7 @@ fi
 chmod 600 "$FOCUSED_LOG"
 ```
 
-The baseline is the pre-Task-1 commit captured before any source edit. Missing, equal, non-ancestor, dirty, or reused revision state is BLOCKED; never substitute origin/main. Do not run unittest discover locally. The complete suite runs exactly once in remote CI. The exact `sandbox_apply: Operation not permitted` failure under a restricted nested macOS sandbox is environmental BLOCKED, not PASS or FAIL; an unrestricted macOS host or remote macOS CI result is authoritative. Any other completed focused failure records FAIL and cannot become PASS.
+The baseline is the pre-Task-1 commit captured before any source edit. Missing, equal, non-ancestor, dirty, or reused revision state is BLOCKED; never substitute origin/main. Do not run unittest discover locally. The complete suite runs exactly once in remote CI. The exact `sandbox_apply: Operation not permitted` failure under a restricted nested macOS sandbox is environmental BLOCKED only when it is the isolated failing condition; an unrestricted macOS host or remote macOS CI result is authoritative. Any concurrent or other completed failure records FAIL and cannot become PASS.
 
 - [ ] **Step 2: Verify active-path hygiene and historical retention.** Use a single no-output search and two explicit history checks:
 
