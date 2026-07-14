@@ -279,6 +279,12 @@ def _artifact_paths(run_dir: Path) -> dict[str, str]:
     }
 
 
+def _toml_basic_string(value: str) -> str:
+    """Serialize a path as a TOML basic string without invalid raw controls."""
+
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _prepare_review_sandbox(root: Path, run_dir: Path) -> tuple[Path, str]:
     """Create an isolated Grok profile that makes the review root read-only."""
 
@@ -288,7 +294,7 @@ def _prepare_review_sandbox(root: Path, run_dir: Path) -> tuple[Path, str]:
     profile = (
         f"[profiles.{profile_name}]\n"
         "extends = \"read-only\"\n"
-        f"read_only = [{json.dumps(os.fspath(root))}]\n"
+        f"read_only = [{_toml_basic_string(os.fspath(root))}]\n"
     ).encode("utf-8")
     _write_private(grok_home / "sandbox.toml", profile)
     return grok_home, profile_name

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -334,16 +335,18 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(review["GROKBUILD_SUBAGENT_CHILD"], "1")
         self.assertEqual(task["KEEP"], "yes")
 
-    def test_review_sandbox_profile_denies_writes_to_temp_worktree(self) -> None:
+    def test_review_sandbox_profile_is_toml_valid_for_every_valid_path(self) -> None:
+        special_root = self.home / 'repo-😀"\\\n\t\r\x01\x7f'
+        special_root.mkdir()
         run_dir = self.home / "run"
         run_dir.mkdir()
-        grok_home, profile_name = runner._prepare_review_sandbox(self.root, run_dir)
+        grok_home, profile_name = runner._prepare_review_sandbox(special_root, run_dir)
         self.assertEqual(grok_home, run_dir / "grok-home")
         self.assertTrue(profile_name.startswith("grokbuild-review-"))
         profile = (grok_home / "sandbox.toml").read_text(encoding="utf-8")
-        self.assertIn(f"[profiles.{profile_name}]", profile)
-        self.assertIn('extends = "read-only"', profile)
-        self.assertIn(f'read_only = [{json.dumps(os.fspath(self.root.resolve()))}]', profile)
+        parsed = tomllib.loads(profile)
+        self.assertEqual(parsed["profiles"][profile_name]["extends"], "read-only")
+        self.assertEqual(parsed["profiles"][profile_name]["read_only"], [os.fspath(special_root.resolve())])
         self.assertEqual(grok_home.stat().st_mode & 0o777, 0o700)
         self.assertEqual((grok_home / "sandbox.toml").stat().st_mode & 0o777, 0o600)
 
