@@ -384,7 +384,7 @@ class RunnerTests(unittest.TestCase):
         wrapper.write_text(
             "#!/opt/homebrew/bin/python3\n"
             "import sys\n"
-            "sys.stderr.write('sandbox-exec: syntax error: expecting )\\n')\n"
+            "sys.stderr.write('sandbox-exec: profile compilation failed\\n')\n"
             "raise SystemExit(65)\n",
             encoding="utf-8",
         )
@@ -401,10 +401,40 @@ class RunnerTests(unittest.TestCase):
 
     def test_sandbox_exec_marker_after_initialize_is_not_wrapper_failure(self) -> None:
         transport = mock.Mock(
-            stderr=b"sandbox-exec: syntax error: child diagnostic\n",
+            stderr=b"sandbox-exec: profile compilation failed\n",
             transcript=b'{"jsonrpc":"2.0","id":1,"result":{}}\n',
         )
         self.assertFalse(runner._sandbox_wrapper_failed(transport))
+
+    def test_sandbox_exec_parameter_diagnostics_map_to_sandbox_error(self) -> None:
+        for diagnostic in (
+            b"sandbox-exec: unbound variable: GROKBUILD_REVIEW_ROOT\n",
+            b"sandbox-exec: invalid data type of path filter; expected pattern, got boolean\n",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                transport = mock.Mock(stderr=diagnostic, transcript=b"")
+                self.assertEqual(runner._sandbox_wrapper_failed(transport), "ACP_SANDBOX_ERROR")
+
+    def test_generic_pre_initialize_child_syntax_error_is_not_wrapper_failure(self) -> None:
+        wrapper = self.home / "sandbox-exec"
+        wrapper.write_text(
+            "#!/opt/homebrew/bin/python3\n"
+            "import os\n"
+            "import sys\n"
+            "child = sys.argv[sys.argv.index('-p') + 2:]\n"
+            "os.execv(child[0], child)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        child = [sys.executable, "-c", "import sys; sys.stderr.write('syntax error: child diagnostic\\n'); raise SystemExit(1)"]
+        with mock.patch.object(runner, "SANDBOX_EXEC", wrapper), mock.patch.object(
+            runner, "ACP_COMMAND", child
+        ), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(
+            runner, "_new_probe", return_value=Probe()
+        ), mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
+            result = runner.execute("review", {"root": os.fspath(self.root), "prompt": "Inspect."})
+        self.assertEqual(result["outcome"], "error")
+        self.assertEqual(result["code"], "ACP_PROTOCOL_ERROR")
 
     def test_artifact_names_and_modes_are_private(self) -> None:
         with mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
@@ -467,9 +497,20 @@ class RunnerTests(unittest.TestCase):
 
     def test_missing_child_binary_maps_to_grok_exec_error(self) -> None:
         missing = self.home / "missing-grok"
-        with mock.patch.object(runner, "SANDBOX_EXEC", None), mock.patch.object(runner, "ACP_COMMAND", [os.fspath(missing)]), mock.patch.object(
-            runner, "GROK_BIN", missing
-        ), mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
+        wrapper = self.home / "sandbox-exec"
+        wrapper.write_text(
+            "#!/opt/homebrew/bin/python3\n"
+            "import sys\n"
+            f"sys.stderr.write(\"sandbox-exec: execvp() of '{missing}' failed: No such file or directory\\n\")\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        with mock.patch.object(runner, "SANDBOX_EXEC", wrapper), mock.patch.object(
+            runner, "ACP_COMMAND", [os.fspath(missing)]
+        ), mock.patch.object(runner, "GROK_BIN", missing), mock.patch.dict(
+            os.environ, {"HOME": os.fspath(self.home)}, clear=False
+        ):
             result = runner.execute("review", {"root": os.fspath(self.root), "prompt": "Inspect."})
         self.assertEqual(result["outcome"], "error")
         self.assertEqual(result["code"], "GROK_EXEC_ERROR")

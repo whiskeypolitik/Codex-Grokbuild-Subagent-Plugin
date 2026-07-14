@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import ctypes
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -52,13 +53,14 @@ _REVIEW_SEATBELT_PROFILE = (
     '(subpath (param "GROKBUILD_REVIEW_GIT_COMMON_DIR")) '
     '(with no-log))'
 )
-_SANDBOX_EXEC_ERROR_MARKERS = (
-    b"sandbox_apply:",
-    b"syntax error:",
-    b"unbound variable:",
-    b"invalid data type of path filter",
-    b"invalid profile",
+_SANDBOX_EXEC_PROFILE_LINES = (
+    re.compile(rb"^sandbox-exec: sandbox_apply: .+$"),
+    re.compile(rb"^sandbox-exec: profile compilation failed(?:: .*)?$"),
+    re.compile(rb"^sandbox-exec: syntax error: .+$"),
+    re.compile(rb"^sandbox-exec: unbound variable: .+$"),
+    re.compile(rb"^sandbox-exec: invalid data type of path filter; expected pattern, got .+$"),
 )
+_SANDBOX_EXECVP_LINE = re.compile(rb"^sandbox-exec: execvp\(\) of '([^'\r\n]+)' failed(?:: .*)?$")
 _RUNS_RELATIVE = Path("Library") / "Application Support" / "grokbuild-subagent" / "runs"
 _PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"})
 
@@ -415,10 +417,7 @@ def _sandbox_command(
     ]
 
 
-def _sandbox_wrapper_failed(transport: Any) -> bool:
-    stderr = bytes(getattr(transport, "stderr", b""))
-    if not any(marker in stderr for marker in _SANDBOX_EXEC_ERROR_MARKERS):
-        return False
+def _sandbox_wrapper_failed(transport: Any, expected_child: str | None = None) -> str | None:
     # A Grok process can write arbitrary stderr after it starts. Only classify
     # a deterministic sandbox-exec diagnostic that occurred before initialize.
     for raw in bytes(getattr(transport, "transcript", b"")).splitlines():
@@ -427,8 +426,14 @@ def _sandbox_wrapper_failed(transport: Any) -> bool:
         except (UnicodeDecodeError, ValueError):
             continue
         if isinstance(message, dict) and message.get("id") == 1 and "result" in message:
-            return False
-    return True
+            return None
+    for line in bytes(getattr(transport, "stderr", b"")).splitlines():
+        if any(pattern.fullmatch(line) for pattern in _SANDBOX_EXEC_PROFILE_LINES):
+            return "ACP_SANDBOX_ERROR"
+        match = _SANDBOX_EXECVP_LINE.fullmatch(line)
+        if match is not None and expected_child is not None and match.group(1) == os.fsencode(expected_child):
+            return "GROK_EXEC_ERROR"
+    return None
 
 
 def _spawn(
@@ -545,16 +550,22 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             turn = client.run(build_prompt(mode, parsed.prompt))
         except acp.ACPError as error:
             if mode == "review":
-                if _sandbox_wrapper_failed(transport):
-                    raise _failure("ACP_SANDBOX_ERROR", "outer sandbox could not be applied") from error
+                wrapper_failure = _sandbox_wrapper_failed(transport, command[0])
+                if wrapper_failure == "ACP_SANDBOX_ERROR":
+                    raise _failure(wrapper_failure, "outer sandbox could not be applied") from error
+                if wrapper_failure == "GROK_EXEC_ERROR":
+                    raise _failure(wrapper_failure, "ACP child could not be launched") from error
                 try:
                     sandbox_pid.reject_fail_open_warning(transport.stderr)
                 except sandbox_pid.SandboxError as warning:
                     raise _sandbox_failure(warning) from warning
             raise _map_acp_error(error) from error
         if mode == "review":
-            if _sandbox_wrapper_failed(transport):
-                raise _failure("ACP_SANDBOX_ERROR", "outer sandbox could not be applied")
+            wrapper_failure = _sandbox_wrapper_failed(transport, command[0])
+            if wrapper_failure == "ACP_SANDBOX_ERROR":
+                raise _failure(wrapper_failure, "outer sandbox could not be applied")
+            if wrapper_failure == "GROK_EXEC_ERROR":
+                raise _failure(wrapper_failure, "ACP child could not be launched")
             try:
                 sandbox_pid.reject_fail_open_warning(transport.stderr)
             except sandbox_pid.SandboxError as warning:
