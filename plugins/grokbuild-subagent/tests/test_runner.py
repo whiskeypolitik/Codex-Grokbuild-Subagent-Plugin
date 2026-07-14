@@ -11,12 +11,16 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from bridge import runner
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10; parser coverage runs on 3.11+ CI.
+    tomllib = None  # type: ignore[assignment]
 
 
 FAKE_ACP = Path(__file__).parent / "fixtures" / "fake_grok_acp.py"
@@ -344,6 +348,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(grok_home, run_dir / "grok-home")
         self.assertTrue(profile_name.startswith("grokbuild-review-"))
         profile = (grok_home / "sandbox.toml").read_text(encoding="utf-8")
+        if tomllib is None:
+            self.skipTest("tomllib is unavailable on Python 3.10")
         parsed = tomllib.loads(profile)
         self.assertEqual(parsed["profiles"][profile_name]["extends"], "read-only")
         self.assertEqual(parsed["profiles"][profile_name]["read_only"], [os.fspath(special_root.resolve())])

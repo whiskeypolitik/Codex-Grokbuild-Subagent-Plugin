@@ -55,6 +55,33 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(source.count("ACP_COMMAND"), 3)
         self.assertNotIn("subprocess.run", source)
 
+    def test_runner_tests_import_without_tomllib(self) -> None:
+        script = """
+import builtins
+import runpy
+import sys
+
+real_import = builtins.__import__
+
+def blocked_import(name, *args, **kwargs):
+    if name == "tomllib":
+        raise ModuleNotFoundError("tomllib intentionally blocked")
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = blocked_import
+runpy.run_path(sys.argv[1], run_name="tests.test_runner")
+"""
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = os.fspath(PLUGIN_ROOT) + os.pathsep + environment.get("PYTHONPATH", "")
+        completed = subprocess.run(
+            [sys.executable, "-c", script, os.fspath(PLUGIN_ROOT / "tests" / "test_runner.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=environment,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_smoke_covers_protocol_cancellation_and_cleanup_matrix(self) -> None:
         completed = subprocess.run(
             [sys.executable, os.fspath(PLUGIN_ROOT / "scripts" / "mcp_smoke.py")],
