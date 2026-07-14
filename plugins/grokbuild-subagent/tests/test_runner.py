@@ -334,6 +334,53 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(review["GROKBUILD_SUBAGENT_CHILD"], "1")
         self.assertEqual(task["KEEP"], "yes")
 
+    def test_review_sandbox_profile_denies_writes_to_temp_worktree(self) -> None:
+        run_dir = self.home / "run"
+        run_dir.mkdir()
+        grok_home, profile_name = runner._prepare_review_sandbox(self.root, run_dir)
+        self.assertEqual(grok_home, run_dir / "grok-home")
+        self.assertTrue(profile_name.startswith("grokbuild-review-"))
+        profile = (grok_home / "sandbox.toml").read_text(encoding="utf-8")
+        self.assertIn(f"[profiles.{profile_name}]", profile)
+        self.assertIn('extends = "read-only"', profile)
+        self.assertIn(f'read_only = [{json.dumps(os.fspath(self.root.resolve()))}]', profile)
+        self.assertEqual(grok_home.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((grok_home / "sandbox.toml").stat().st_mode & 0o777, 0o600)
+
+    def test_review_profile_name_does_not_collide_with_project_sandbox_config(self) -> None:
+        project_grok = self.root / ".grok"
+        project_grok.mkdir()
+        project_config = project_grok / "sandbox.toml"
+        project_config.write_text(
+            "[profiles.grokbuild-review]\n"
+            "extends = \"workspace\"\n"
+            f"read_write = [{json.dumps(os.fspath(self.root))}]\n",
+            encoding="utf-8",
+        )
+        run_dir = self.home / "run"
+        run_dir.mkdir()
+        _, profile_name = runner._prepare_review_sandbox(self.root, run_dir)
+        self.assertNotEqual(profile_name, "grokbuild-review")
+        self.assertNotIn(f"[profiles.{profile_name}]", project_config.read_text(encoding="utf-8"))
+
+    def test_review_environment_points_to_isolated_profile_and_existing_auth(self) -> None:
+        run_dir = self.home / "run"
+        run_dir.mkdir()
+        grok_home, profile_name = runner._prepare_review_sandbox(self.root, run_dir)
+        auth_path = self.home / "source-auth.json"
+        auth_path.write_text("not copied\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GROK_AUTH_PATH": os.fspath(auth_path)}, clear=False):
+            environment = runner._child_environment(
+                "review",
+                sandbox_home=grok_home,
+                sandbox_profile=profile_name,
+            )
+        self.assertEqual(environment["GROK_HOME"], os.fspath(grok_home))
+        self.assertEqual(environment["GROK_SANDBOX"], profile_name)
+        self.assertEqual(environment["GROK_AUTH_PATH"], os.fspath(auth_path))
+        self.assertEqual(auth_path.read_text(encoding="utf-8"), "not copied\n")
+        self.assertFalse((grok_home / "auth.json").exists())
+
     def test_artifact_names_and_modes_are_private(self) -> None:
         with mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
             run_dir = runner.create_run()

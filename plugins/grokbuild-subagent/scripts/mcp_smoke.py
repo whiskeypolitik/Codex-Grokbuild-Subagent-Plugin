@@ -125,7 +125,8 @@ def _run_fake(
             with patches[4], patches[5]:
                 result = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."}, cancellation)
     observed = json.loads((home / f"{mode}.env.json").read_text(encoding="utf-8"))
-    assert observed == {"GROKBUILD_SUBAGENT_CHILD": "1", "GROK_SANDBOX": "read-only"}
+    assert observed["GROKBUILD_SUBAGENT_CHILD"] == "1"
+    assert observed["GROK_SANDBOX"].startswith("grokbuild-review-")
     return result
 
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import ctypes
 import os
+import secrets
 import signal
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -42,6 +44,7 @@ SANDBOX_CHECK_NO_REPORT = 1 << 30
 
 _ARTIFACT_DIR_MODE = 0o700
 _ARTIFACT_FILE_MODE = 0o600
+_REVIEW_SANDBOX_PROFILE = "grokbuild-review"
 _RUNS_RELATIVE = Path("Library") / "Application Support" / "grokbuild-subagent" / "runs"
 _PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"})
 
@@ -202,11 +205,19 @@ def _command() -> list[str]:
     return command
 
 
-def _child_environment(mode: str) -> dict[str, str]:
+def _child_environment(
+    mode: str,
+    *,
+    sandbox_home: Path | None = None,
+    sandbox_profile: str | None = None,
+) -> dict[str, str]:
     environment = dict(os.environ)
     environment["GROKBUILD_SUBAGENT_CHILD"] = "1"
     if mode == "review":
-        environment["GROK_SANDBOX"] = "read-only"
+        environment["GROK_SANDBOX"] = sandbox_profile or "read-only"
+        if sandbox_home is not None:
+            environment["GROK_HOME"] = os.fspath(sandbox_home)
+            environment.setdefault("GROK_AUTH_PATH", os.fspath(Path.home() / ".grok" / "auth.json"))
     else:
         environment.pop("GROK_SANDBOX", None)
     return environment
@@ -266,6 +277,21 @@ def _artifact_paths(run_dir: Path) -> dict[str, str]:
         "provenance": str(run_dir / "provenance.json"),
         "result": str(run_dir / "result.json"),
     }
+
+
+def _prepare_review_sandbox(root: Path, run_dir: Path) -> tuple[Path, str]:
+    """Create an isolated Grok profile that makes the review root read-only."""
+
+    grok_home = run_dir / "grok-home"
+    _ensure_private_directory(grok_home)
+    profile_name = f"{_REVIEW_SANDBOX_PROFILE}-{secrets.token_hex(16)}"
+    profile = (
+        f"[profiles.{profile_name}]\n"
+        "extends = \"read-only\"\n"
+        f"read_only = [{json.dumps(os.fspath(root))}]\n"
+    ).encode("utf-8")
+    _write_private(grok_home / "sandbox.toml", profile)
+    return grok_home, profile_name
 
 
 def _write_private(path: Path, data: bytes) -> None:
@@ -365,6 +391,8 @@ def _spawn(
     command: list[str],
     root: Path,
     mode: str,
+    *,
+    environment: dict[str, str] | None = None,
 ) -> subprocess.Popen[bytes]:
     try:
         return subprocess.Popen(
@@ -375,7 +403,7 @@ def _spawn(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            env=_child_environment(mode),
+            env=environment if environment is not None else _child_environment(mode),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise _failure("GROK_EXEC_ERROR", "ACP child could not be launched") from exc
@@ -418,6 +446,7 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
     artifacts: dict[str, str] | None = None
     transport: Any | None = None
     root: Path | None = None
+    sandbox_home: Path | None = None
     prompt_bytes = b""
     provenance: dict[str, Any] = {"mode": mode}
 
@@ -441,13 +470,23 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
         run_dir = create_run()
         artifacts = _artifact_paths(run_dir)
         _write_private(Path(artifacts["prompt"]), prompt_bytes)
+        if mode == "review":
+            sandbox_home = run_dir / "grok-home"
+            sandbox_home, sandbox_profile = _prepare_review_sandbox(root, run_dir)
+            child_environment = _child_environment(
+                mode,
+                sandbox_home=sandbox_home,
+                sandbox_profile=sandbox_profile,
+            )
+        else:
+            child_environment = _child_environment(mode)
         if mode == "task":
             root = validate_linked_worktree(parsed.root, deadline=child_deadline)
         if time.monotonic() >= child_deadline:
             raise _failure("GROK_TIMEOUT", "child deadline expired before spawn")
         command = _command()
         provenance.update({"root": str(root), "command": command, "child_deadline": child_deadline, "host_deadline": host_deadline})
-        process = _spawn(command, root, mode)
+        process = _spawn(command, root, mode, environment=child_environment)
         try:
             process_group = os.getpgid(process.pid)
         except OSError:
@@ -526,6 +565,8 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
                 process_value.wait(timeout=max(0.0, host_deadline - time.monotonic()))
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        if sandbox_home is not None:
+            shutil.rmtree(sandbox_home, ignore_errors=True)
 
 
 __all__ = [
