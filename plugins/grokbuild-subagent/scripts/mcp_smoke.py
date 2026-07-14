@@ -106,6 +106,7 @@ def _run_fake(
         return transport
 
     patches = [
+        mock.patch.object(runner, "SANDBOX_EXEC", None),
         mock.patch.object(runner, "GROK_BIN", Path(sys.executable)),
         mock.patch.object(runner, "ACP_COMMAND", fake_command),
         mock.patch.object(runner, "_new_probe", return_value=probe),
@@ -118,15 +119,15 @@ def _run_fake(
                 mock.patch.object(runner.acp, "SubprocessTransport", side_effect=make_transport),
             ]
         )
-    with patches[0], patches[1], patches[2], patches[3]:
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
         if capture is None:
             result = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."}, cancellation)
         else:
-            with patches[4], patches[5]:
+            with patches[5], patches[6]:
                 result = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."}, cancellation)
     observed = json.loads((home / f"{mode}.env.json").read_text(encoding="utf-8"))
     assert observed["GROKBUILD_SUBAGENT_CHILD"] == "1"
-    assert observed["GROK_SANDBOX"].startswith("grokbuild-review-")
+    assert observed["GROK_SANDBOX"] == "read-only"
     return result
 
 
@@ -313,7 +314,7 @@ def main() -> None:
 
         timeout_command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
         timeout_environment = {"HOME": os.fspath(home), "FAKE_ACP_MODE": "timeout", "FAKE_ACP_FRAMES": os.fspath(home / "timeout.ndjson"), "FAKE_ACP_DESCENDANT_PID": os.fspath(home / "timeout.pid")}
-        with mock.patch.object(runner, "ACP_COMMAND", timeout_command), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(runner, "_new_probe", return_value=probe), mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.5), mock.patch.object(runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.2), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", 0.3), mock.patch.dict(os.environ, timeout_environment, clear=False):
+        with mock.patch.object(runner, "SANDBOX_EXEC", None), mock.patch.object(runner, "ACP_COMMAND", timeout_command), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(runner, "_new_probe", return_value=probe), mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.5), mock.patch.object(runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.2), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", 0.3), mock.patch.dict(os.environ, timeout_environment, clear=False):
             timeout = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."})
         assert timeout["outcome"] == "error" and timeout["code"] == "GROK_TIMEOUT"
 

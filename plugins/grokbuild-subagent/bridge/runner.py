@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 import ctypes
 import os
-import secrets
 import signal
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -44,7 +42,23 @@ SANDBOX_CHECK_NO_REPORT = 1 << 30
 
 _ARTIFACT_DIR_MODE = 0o700
 _ARTIFACT_FILE_MODE = 0o600
-_REVIEW_SANDBOX_PROFILE = "grokbuild-review"
+SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+_SANDBOX_ROOT_PARAM = "GROKBUILD_REVIEW_ROOT"
+_REVIEW_SEATBELT_PROFILE = (
+    '(version 1) (allow default) '
+    '(deny file-write* '
+    '(subpath (param "GROKBUILD_REVIEW_ROOT")) '
+    '(subpath (param "GROKBUILD_REVIEW_GIT_DIR")) '
+    '(subpath (param "GROKBUILD_REVIEW_GIT_COMMON_DIR")) '
+    '(with no-log))'
+)
+_SANDBOX_EXEC_ERROR_MARKERS = (
+    b"sandbox_apply:",
+    b"syntax error:",
+    b"unbound variable:",
+    b"invalid data type of path filter",
+    b"invalid profile",
+)
 _RUNS_RELATIVE = Path("Library") / "Application Support" / "grokbuild-subagent" / "runs"
 _PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"})
 
@@ -205,19 +219,11 @@ def _command() -> list[str]:
     return command
 
 
-def _child_environment(
-    mode: str,
-    *,
-    sandbox_home: Path | None = None,
-    sandbox_profile: str | None = None,
-) -> dict[str, str]:
+def _child_environment(mode: str) -> dict[str, str]:
     environment = dict(os.environ)
     environment["GROKBUILD_SUBAGENT_CHILD"] = "1"
     if mode == "review":
-        environment["GROK_SANDBOX"] = sandbox_profile or "read-only"
-        if sandbox_home is not None:
-            environment["GROK_HOME"] = os.fspath(sandbox_home)
-            environment.setdefault("GROK_AUTH_PATH", os.fspath(Path.home() / ".grok" / "auth.json"))
+        environment["GROK_SANDBOX"] = "read-only"
     else:
         environment.pop("GROK_SANDBOX", None)
     return environment
@@ -277,27 +283,6 @@ def _artifact_paths(run_dir: Path) -> dict[str, str]:
         "provenance": str(run_dir / "provenance.json"),
         "result": str(run_dir / "result.json"),
     }
-
-
-def _toml_basic_string(value: str) -> str:
-    """Serialize a path as a TOML basic string without invalid raw controls."""
-
-    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
-
-
-def _prepare_review_sandbox(root: Path, run_dir: Path) -> tuple[Path, str]:
-    """Create an isolated Grok profile that makes the review root read-only."""
-
-    grok_home = run_dir / "grok-home"
-    _ensure_private_directory(grok_home)
-    profile_name = f"{_REVIEW_SANDBOX_PROFILE}-{secrets.token_hex(16)}"
-    profile = (
-        f"[profiles.{profile_name}]\n"
-        "extends = \"read-only\"\n"
-        f"read_only = [{_toml_basic_string(os.fspath(root))}]\n"
-    ).encode("utf-8")
-    _write_private(grok_home / "sandbox.toml", profile)
-    return grok_home, profile_name
 
 
 def _write_private(path: Path, data: bytes) -> None:
@@ -393,6 +378,59 @@ def _platform_sandbox_check(pid: int, operation: str, path: str) -> int:
     return int(function(int(pid), os.fsencode(operation), filter_type, ctypes.c_char_p(os.fsencode(path))))
 
 
+def _git_control_paths(root: Path) -> tuple[Path, Path]:
+    paths: list[Path] = []
+    for argument in ("--git-dir", "--git-common-dir"):
+        value = Path(_git_text(root, "rev-parse", argument))
+        if not value.is_absolute():
+            value = root / value
+        try:
+            paths.append(value.resolve(strict=True))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise _failure("ACP_SANDBOX_ERROR", "Git control directory is invalid") from exc
+    return paths[0], paths[1]
+
+
+def _sandbox_command(
+    command: list[str],
+    root: Path,
+    mode: str,
+    *,
+    git_dirs: tuple[Path, Path] | None = None,
+) -> list[str]:
+    if mode != "review" or SANDBOX_EXEC is None:
+        return list(command)
+    git_dir, git_common_dir = git_dirs or _git_control_paths(root)
+    return [
+        os.fspath(SANDBOX_EXEC),
+        "-D",
+        f"{_SANDBOX_ROOT_PARAM}={os.fspath(root)}",
+        "-D",
+        f"GROKBUILD_REVIEW_GIT_DIR={os.fspath(git_dir)}",
+        "-D",
+        f"GROKBUILD_REVIEW_GIT_COMMON_DIR={os.fspath(git_common_dir)}",
+        "-p",
+        _REVIEW_SEATBELT_PROFILE,
+        *command,
+    ]
+
+
+def _sandbox_wrapper_failed(transport: Any) -> bool:
+    stderr = bytes(getattr(transport, "stderr", b""))
+    if not any(marker in stderr for marker in _SANDBOX_EXEC_ERROR_MARKERS):
+        return False
+    # A Grok process can write arbitrary stderr after it starts. Only classify
+    # a deterministic sandbox-exec diagnostic that occurred before initialize.
+    for raw in bytes(getattr(transport, "transcript", b"")).splitlines():
+        try:
+            message = json.loads(raw)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if isinstance(message, dict) and message.get("id") == 1 and "result" in message:
+            return False
+    return True
+
+
 def _spawn(
     command: list[str],
     root: Path,
@@ -402,7 +440,7 @@ def _spawn(
 ) -> subprocess.Popen[bytes]:
     try:
         return subprocess.Popen(
-            command,
+            _sandbox_command(command, root, mode),
             shell=False,
             cwd=os.fspath(root),
             stdin=subprocess.PIPE,
@@ -452,7 +490,6 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
     artifacts: dict[str, str] | None = None
     transport: Any | None = None
     root: Path | None = None
-    sandbox_home: Path | None = None
     prompt_bytes = b""
     provenance: dict[str, Any] = {"mode": mode}
 
@@ -476,16 +513,7 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
         run_dir = create_run()
         artifacts = _artifact_paths(run_dir)
         _write_private(Path(artifacts["prompt"]), prompt_bytes)
-        if mode == "review":
-            sandbox_home = run_dir / "grok-home"
-            sandbox_home, sandbox_profile = _prepare_review_sandbox(root, run_dir)
-            child_environment = _child_environment(
-                mode,
-                sandbox_home=sandbox_home,
-                sandbox_profile=sandbox_profile,
-            )
-        else:
-            child_environment = _child_environment(mode)
+        child_environment = _child_environment(mode)
         if mode == "task":
             root = validate_linked_worktree(parsed.root, deadline=child_deadline)
         if time.monotonic() >= child_deadline:
@@ -517,12 +545,16 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             turn = client.run(build_prompt(mode, parsed.prompt))
         except acp.ACPError as error:
             if mode == "review":
+                if _sandbox_wrapper_failed(transport):
+                    raise _failure("ACP_SANDBOX_ERROR", "outer sandbox could not be applied") from error
                 try:
                     sandbox_pid.reject_fail_open_warning(transport.stderr)
                 except sandbox_pid.SandboxError as warning:
                     raise _sandbox_failure(warning) from warning
             raise _map_acp_error(error) from error
         if mode == "review":
+            if _sandbox_wrapper_failed(transport):
+                raise _failure("ACP_SANDBOX_ERROR", "outer sandbox could not be applied")
             try:
                 sandbox_pid.reject_fail_open_warning(transport.stderr)
             except sandbox_pid.SandboxError as warning:
@@ -571,8 +603,6 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
                 process_value.wait(timeout=max(0.0, host_deadline - time.monotonic()))
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        if sandbox_home is not None:
-            shutil.rmtree(sandbox_home, ignore_errors=True)
 
 
 __all__ = [
