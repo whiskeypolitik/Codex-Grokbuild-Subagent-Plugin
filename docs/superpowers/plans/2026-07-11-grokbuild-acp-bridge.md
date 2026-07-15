@@ -44,9 +44,9 @@ and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-
   is not a whole-call deadline: post-ACP Git/status capture, result projection,
   and artifact writes may finish later.
 - Artifacts are private mode-0700 directories and mode-0600 files. Public
-  results contain bounded `agent_message_chunk` text forwarded without
-  comprehensive redaction, fixed protocol-derived event summaries, changed
-  paths for task, and safe artifact paths.
+  results contain validated `agent_message_chunk` text forwarded without
+  comprehensive redaction, fixed-label protocol-derived event summaries,
+  changed paths for task, and safe artifact paths.
 - Changed paths come only from bounded
   `git status --porcelain=v1 -z --untracked-files=all` after the task. Parse
   NUL-delimited paths safely; a rename may expose only its destination.
@@ -264,11 +264,14 @@ BridgeResult(outcome: Literal["ok", "error"], code: str | None,
              result: ACPCompletion | None, artifacts: Mapping[str, str] | None)
 ~~~
 
-Enforce bounds for root (4096 bytes), prompt (65536 bytes), frame (262144
-bytes), transcript (1048576 bytes), stderr (262144 bytes), final text (8192
-characters), event summaries (1024), and changed files (1024). Reject NUL,
-control, invalid UTF-8, credential markers, unsafe artifact paths, and
-oversized values. Keep the artifacts type exactly Mapping[str, str] | None.
+Enforce bounds for root (4096 bytes), UTF-8 prompt (33554432 bytes, exactly half
+the 67108864-byte frame bound), and changed files (1024). Encode outgoing JSON
+with `ensure_ascii=False`. Charge outgoing frame bytes, incoming frame bytes,
+and stderr bytes exactly once against one demand-grown 1073741824-byte shared
+lifecycle budget. Do not preallocate the maximum, and do not impose independent
+stderr, final-text, or event-summary count caps. Reject NUL, control, invalid
+UTF-8, credential markers, unsafe artifact paths, frame overflow, and shared
+lifecycle overflow. Keep the artifacts type exactly Mapping[str, str] | None.
 
 runner.py must:
 

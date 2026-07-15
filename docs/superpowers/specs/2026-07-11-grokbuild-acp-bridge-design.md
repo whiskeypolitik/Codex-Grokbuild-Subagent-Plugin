@@ -91,11 +91,14 @@ class ACPClient:
 Transport requirements:
 
 - NDJSON frames are read in bounded chunks; no unbounded readline or queue.
-  MAX_FRAME_BYTES is 262144, MAX_TRANSCRIPT_BYTES is 1048576, and
-  MAX_STDERR_BYTES is 262144. Every ACP stdout/stderr stream uses incremental
-  cap+1 detection. A frame, transcript, stderr, or semantic-projection bound
-  overflow maps to `OUTPUT_OVERFLOW`; malformed known data remains
-  `ACP_PROTOCOL_ERROR`.
+  `MAX_PROMPT_BYTES` is 33554432, exactly half of `MAX_FRAME_BYTES` at
+  67108864. `MAX_TRANSCRIPT_BYTES` is 1073741824 and is one shared lifecycle
+  budget charged once for each outgoing frame byte, incoming frame byte, and
+  stderr byte. Storage grows only with observed bytes; no maximum-sized buffer
+  is preallocated. There is no independent stderr, final-message, or
+  event-summary count cap. A frame or shared lifecycle overflow maps to
+  `OUTPUT_OVERFLOW`; malformed known data remains `ACP_PROTOCOL_ERROR`.
+- Outgoing JSON uses `ensure_ascii=False` and is encoded directly as UTF-8.
 - Every request, response, and notification frame carries
   `"jsonrpc":"2.0"`. Outgoing request IDs are the integers 1, 2, and 3 for
   initialize, session/new, and session/prompt. Incoming `RequestId` values
@@ -254,10 +257,12 @@ content; fixed event labels/statuses and changed paths are emitted; and agent
 titles, arguments, locations, rawInput, rawOutput, and other update data are
 discarded. Because the final text is forwarded rather than comprehensively
 redacted, Grok may repeat sensitive prompt, repository, or environment content.
-Public text and paths are UTF-8/control-safe and bounded (prompt 65536 bytes,
-final message 8192 characters, 1024 event summaries, 1024 changed files);
-public text validation rejects a small credential-marker list, which is a
-bounded guard rather than an absolute no-secrets guarantee.
+Public text and paths are UTF-8/control-safe. Prompts are bounded at 33554432
+UTF-8 bytes, frames at 67108864 bytes, and the shared ACP/stderr lifecycle at
+1073741824 bytes. Final messages and event summaries have no independent count
+cap; changed files remain bounded at 1024. Public text validation rejects a
+small credential-marker list, which is a guard rather than an absolute
+no-secrets guarantee.
 
 ## Recursion guard
 
