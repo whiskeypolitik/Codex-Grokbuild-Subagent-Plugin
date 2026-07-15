@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 from bridge import contracts
 
@@ -20,12 +21,10 @@ class ContractTests(unittest.TestCase):
 
     def test_exact_bounds_and_failure_taxonomy(self) -> None:
         self.assertEqual(contracts.MAX_ROOT_BYTES, 4096)
-        self.assertEqual(contracts.MAX_PROMPT_BYTES, 65536)
-        self.assertEqual(contracts.MAX_FRAME_BYTES, 262144)
-        self.assertEqual(contracts.MAX_TRANSCRIPT_BYTES, 1048576)
-        self.assertEqual(contracts.MAX_STDERR_BYTES, 262144)
-        self.assertEqual(contracts.MAX_FINAL_MESSAGE_CHARS, 8192)
-        self.assertEqual(contracts.MAX_EVENT_SUMMARIES, 1024)
+        self.assertEqual(contracts.MAX_FRAME_BYTES, 67_108_864)
+        self.assertEqual(contracts.MAX_PROMPT_BYTES, 33_554_432)
+        self.assertEqual(contracts.MAX_PROMPT_BYTES, contracts.MAX_FRAME_BYTES // 2)
+        self.assertEqual(contracts.MAX_TRANSCRIPT_BYTES, 1_073_741_824)
         self.assertEqual(contracts.MAX_CHANGED_FILES, 1024)
         self.assertEqual(
             set(contracts.FAILURE_CODES),
@@ -54,10 +53,14 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
     def test_text_rejects_controls_credentials_and_bounds(self) -> None:
-        for prompt in ("x\x01", "Authorization: Bearer secret", "p" * (contracts.MAX_PROMPT_BYTES + 1)):
+        for prompt in ("x\x01", "Authorization: Bearer secret"):
             with self.subTest(prompt=prompt[:20]), self.assertRaises(contracts.BridgeFailure) as raised:
                 contracts.parse_tool_input({"root": "/tmp/repo", "prompt": prompt})
             self.assertEqual(raised.exception.code, "INVALID_INPUT")
+        with mock.patch.object(contracts, "MAX_PROMPT_BYTES", 8):
+            with self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.parse_tool_input({"root": "/tmp/repo", "prompt": "p" * 9})
+        self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
     def test_success_result_uses_result_not_legacy_report(self) -> None:
         payload = contracts.result_payload("ok", None, self.completion(), self.artifacts())
@@ -75,8 +78,6 @@ class ContractTests(unittest.TestCase):
 
     def test_completion_bounds_and_enum_validation(self) -> None:
         cases = (
-            contracts.ACPCompletion("end_turn", "x" * (contracts.MAX_FINAL_MESSAGE_CHARS + 1), (), ()),
-            contracts.ACPCompletion("end_turn", None, tuple(self.event() for _ in range(1025)), ()),
             contracts.ACPCompletion("end_turn", None, (), tuple(contracts.ChangedFile(str(i), "added") for i in range(1025))),
             contracts.ACPCompletion("end_turn", None, (self.event("invalid", "unknown"),), ()),
             contracts.ACPCompletion("end_turn", None, (), (contracts.ChangedFile("x", "invalid"),)),
@@ -85,6 +86,13 @@ class ContractTests(unittest.TestCase):
             with self.subTest(completion=completion), self.assertRaises(contracts.BridgeFailure) as raised:
                 contracts.result_payload("ok", None, completion, self.artifacts())
             self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_completion_has_no_final_message_or_event_count_cap(self) -> None:
+        events = tuple(self.event() for _ in range(1_100))
+        completion = contracts.ACPCompletion("end_turn", "x" * 9_000, events, ())
+        result = contracts.result_payload("ok", None, completion, self.artifacts())["result"]
+        self.assertEqual(len(result["final_message"]), 9_000)
+        self.assertEqual(len(result["event_summaries"]), 1_100)
 
     def test_build_prompt_contains_only_mode_boundary_and_user_prompt(self) -> None:
         review = contracts.build_prompt("review", "Inspect target.")
@@ -178,8 +186,8 @@ class ContractTests(unittest.TestCase):
                 contracts.result_payload("ok", None, completion, self.artifacts())
             self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
-    def test_final_message_character_bound_is_enforced_after_utf8_validation(self) -> None:
-        for value in ("x\x00", "x" * (contracts.MAX_FINAL_MESSAGE_CHARS + 1)):
+    def test_final_message_still_rejects_invalid_text(self) -> None:
+        for value in ("x\x00", "\ud800"):
             completion = contracts.ACPCompletion("end_turn", value, (), ())
             with self.subTest(size=len(value)), self.assertRaises(contracts.BridgeFailure) as raised:
                 contracts.result_payload("ok", None, completion, self.artifacts())
@@ -201,9 +209,9 @@ class ContractTests(unittest.TestCase):
             contracts.BridgeFailure("NOT_A_FAILURE_CODE", "private detail")
 
     def test_prompt_byte_bound_is_utf8_bytes_not_character_count(self) -> None:
-        prompt = "é" * (contracts.MAX_PROMPT_BYTES // 2 + 1)
-        with self.assertRaises(contracts.BridgeFailure) as raised:
-            contracts.parse_tool_input({"root": "/tmp", "prompt": prompt})
+        with mock.patch.object(contracts, "MAX_PROMPT_BYTES", 3):
+            with self.assertRaises(contracts.BridgeFailure) as raised:
+                contracts.parse_tool_input({"root": "/tmp", "prompt": "éé"})
         self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
     def test_changed_file_paths_reject_controls_and_invalid_utf8(self) -> None:

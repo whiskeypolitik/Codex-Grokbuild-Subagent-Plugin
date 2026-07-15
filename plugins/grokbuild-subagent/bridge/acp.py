@@ -19,15 +19,14 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from .contracts import ACPTurn, EventSummary, MAX_WRAPPED_PROMPT_BYTES
-
-
-MAX_FRAME_BYTES = 262_144
-MAX_TRANSCRIPT_BYTES = 1_048_576
-MAX_STDERR_BYTES = 262_144
-MAX_PROMPT_BYTES = 65_536
-MAX_FINAL_MESSAGE_CHARS = 8_192
-MAX_EVENT_SUMMARIES = 1024
+from .contracts import (
+    ACPTurn,
+    EventSummary,
+    MAX_FRAME_BYTES,
+    MAX_PROMPT_BYTES,
+    MAX_TRANSCRIPT_BYTES,
+    MAX_WRAPPED_PROMPT_BYTES,
+)
 PROTOCOL_GRACE_SECONDS = 5.0
 TERM_GRACE_SECONDS = 5.0
 
@@ -184,17 +183,16 @@ class SubprocessTransport(ACPTransport):
         *,
         max_frame_bytes: int = MAX_FRAME_BYTES,
         max_transcript_bytes: int = MAX_TRANSCRIPT_BYTES,
-        max_stderr_bytes: int = MAX_STDERR_BYTES,
     ) -> None:
         self.process = process
         self.max_frame_bytes = int(max_frame_bytes)
         self.max_transcript_bytes = int(max_transcript_bytes)
-        self.max_stderr_bytes = int(max_stderr_bytes)
         self._write_lock = threading.Lock()
         self._record_lock = threading.Lock()
         self._stdout_buffer = bytearray()
         self._transcript = bytearray()
         self._stderr = bytearray()
+        self._transcript_bytes = 0
         self._overflow = threading.Event()
         self._closed = threading.Event()
         self._cancel_event: threading.Event | None = None
@@ -223,17 +221,25 @@ class SubprocessTransport(ACPTransport):
     def bind_cancel_event(self, event: threading.Event) -> None:
         self._cancel_event = event
 
-    def _record(self, raw: bytes) -> None:
+    def _record(self, raw: bytes, *, stderr: bool = False) -> None:
         with self._record_lock:
-            if len(self._transcript) + len(raw) > self.max_transcript_bytes:
+            remaining = self.max_transcript_bytes - self._transcript_bytes
+            if len(raw) > remaining:
+                if stderr and remaining > 0:
+                    self._stderr.extend(raw[:remaining])
+                    self._transcript_bytes += remaining
                 self._overflow.set()
-                raise ACPError("OUTPUT_OVERFLOW", "ACP transcript exceeds its byte bound")
-            self._transcript.extend(raw)
+                raise ACPError("OUTPUT_OVERFLOW", "ACP transcript lifecycle exceeds its byte bound")
+            self._transcript_bytes += len(raw)
+            (self._stderr if stderr else self._transcript).extend(raw)
 
     def send(self, message: dict[str, object]) -> None:
         if not isinstance(message, dict):
             raise ACPError("ACP_PROTOCOL_ERROR", "ACP outgoing frame must be an object")
-        raw = (json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            raw = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP outgoing frame is not valid UTF-8") from exc
         if len(raw) - 1 > self.max_frame_bytes:
             raise ACPError("OUTPUT_OVERFLOW", "ACP outgoing frame exceeds its byte bound")
         with self._write_lock:
@@ -292,6 +298,7 @@ class SubprocessTransport(ACPTransport):
                 if self._stdout_buffer:
                     raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame ended without LF")
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP peer disconnected")
+            self._record(chunk)
             newline = chunk.find(b"\n")
             if newline >= 0:
                 if len(self._stdout_buffer) + newline > self.max_frame_bytes:
@@ -305,7 +312,6 @@ class SubprocessTransport(ACPTransport):
 
     def receive(self, deadline: float) -> dict[str, object]:
         raw = self._readline(deadline)
-        self._record(raw)
         try:
             value = json.loads(raw[:-1].decode("utf-8"), parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, ValueError) as exc:
@@ -341,12 +347,10 @@ class SubprocessTransport(ACPTransport):
                     break
                 if not chunk:
                     break
-                with self._record_lock:
-                    if len(self._stderr) + len(chunk) > self.max_stderr_bytes:
-                        self._stderr.extend(chunk[: self.max_stderr_bytes + 1 - len(self._stderr)])
-                        self._overflow.set()
-                        break
-                    self._stderr.extend(chunk)
+                try:
+                    self._record(chunk, stderr=True)
+                except ACPError:
+                    break
         finally:
             self._stderr_done.set()
 
@@ -392,6 +396,7 @@ class ACPClient:
         self._cancel_sent = False
         self._terminal_winner: str | None = None
         self._prompt_send_active = False
+        self._prompt_in_flight = False
         self._session_id: str | None = None
         self._reverse_ids: set[Any] = set()
         self._extension_response_ids: set[str] = set()
@@ -399,7 +404,6 @@ class ACPClient:
         self._policy_deadline: float | None = None
         self._events: list[EventSummary] = []
         self._message_parts: list[str] = []
-        self._message_chars = 0
         self._running = False
         self._running_lock = threading.Lock()
         self._stderr_path = Path(stderr_path) if stderr_path is not None else None
@@ -578,9 +582,6 @@ class ACPClient:
             self._validate_content_chunk(update)
             self._add_event("agent_message", "unknown")
             for text in self._text_values(update.get("content")):
-                self._message_chars += len(text)
-                if self._message_chars > MAX_FINAL_MESSAGE_CHARS:
-                    raise ACPError("OUTPUT_OVERFLOW", "final message exceeds its character bound")
                 self._message_parts.append(text)
         elif discriminator == "plan":
             self._validate_plan_entries(update.get("entries"))
@@ -811,7 +812,13 @@ class ACPClient:
             cls._validate_meta(location)
 
     def _validate_permission_request(self, params: Any) -> None:
-        if not isinstance(params, dict) or params.get("sessionId") != self._session_id:
+        if (
+            not isinstance(params, dict)
+            or not isinstance(self._session_id, str)
+            or not self._session_id
+            or params.get("sessionId") != self._session_id
+            or not self._prompt_in_flight
+        ):
             raise ACPError("ACP_PROTOCOL_ERROR", "permission request session is invalid")
         tool_call = params.get("toolCall")
         self._validate_tool_call(tool_call, update=True)
@@ -921,8 +928,6 @@ class ACPClient:
             ACPClient._validate_meta(entry)
 
     def _add_event(self, kind: str, status: str) -> None:
-        if len(self._events) >= MAX_EVENT_SUMMARIES:
-            raise ACPError("OUTPUT_OVERFLOW", "event summary projection exceeds its bound")
         self._events.append(EventSummary(kind, status))
 
     def _send_prompt(self, session_id: str, prompt: str) -> None:
@@ -1000,7 +1005,11 @@ class ACPClient:
             self._sandbox_checkpoint("before_prompt")
             self._raise_if_cancelled()
             self._send_prompt(session_id, prompt)
-            response = self._receive_until_response(3)
+            self._prompt_in_flight = True
+            try:
+                response = self._receive_until_response(3)
+            finally:
+                self._prompt_in_flight = False
             stop_reason = response["result"].get("stopReason")
             if not isinstance(stop_reason, str) or stop_reason not in _STOP_REASON_VALUES:
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP stop reason is invalid")
@@ -1034,13 +1043,14 @@ class ACPClient:
         # peer can consume session/cancel and finish its own response. Keep
         # stdin open for that window so the peer observes cancellation.
         if has_session:
-            # Keep a small slice of the original host deadline for TERM/KILL
-            # after protocol grace.  The normal 300-second host window still
-            # receives the full five-second protocol grace.
+            # Keep a slice of the host deadline for TERM/KILL after protocol
+            # grace.  The normal 300-second host window still receives the
+            # full five-second protocol grace; tighter host budgets skip the
+            # grace rather than overrunning the caller's deadline.
             remaining = _remaining(self.deadline)
             grace_seconds = min(
                 PROTOCOL_GRACE_SECONDS,
-                max(0.25, remaining - TERM_GRACE_SECONDS),
+                max(0.0, remaining - TERM_GRACE_SECONDS),
             )
             grace_until = min(self.deadline, time.monotonic() + grace_seconds)
             while process.poll() is None and time.monotonic() < grace_until:
@@ -1070,18 +1080,18 @@ class ACPClient:
                 process.wait(timeout=left)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        join = getattr(self.transport, "join", None)
+        if callable(join):
+            join(_remaining(self.deadline))
         try:
             self.transport.close()
         except Exception:
             pass
-        join = getattr(self.transport, "join", None)
-        if callable(join):
-            join(_remaining(self.deadline))
         if self._stderr_path is not None:
             try:
                 self._stderr_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 self._stderr_path.parent.chmod(0o700)
-                self._stderr_path.write_bytes(getattr(self.transport, "stderr", b"")[:MAX_STDERR_BYTES])
+                self._stderr_path.write_bytes(getattr(self.transport, "stderr", b""))
                 self._stderr_path.chmod(0o600)
             except OSError:
                 pass
@@ -1096,11 +1106,8 @@ __all__ = [
     "ACPTurn",
     "CancellationToken",
     "EventSummary",
-    "MAX_EVENT_SUMMARIES",
-    "MAX_FINAL_MESSAGE_CHARS",
     "MAX_FRAME_BYTES",
     "MAX_PROMPT_BYTES",
-    "MAX_STDERR_BYTES",
     "MAX_TRANSCRIPT_BYTES",
     "MAX_WRAPPED_PROMPT_BYTES",
     "SubprocessTransport",

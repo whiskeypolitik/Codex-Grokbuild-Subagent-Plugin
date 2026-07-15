@@ -6,3 +6,21 @@ __pycache__/
 
 # Private GrokBuild run artifacts
 runs/
+
+# Common local OS/editor state
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Coverage output
+.coverage
+coverage.xml
+htmlcov/
+
+# Local environment and logs
+.env
+!.env.example
+*.log
+logs/

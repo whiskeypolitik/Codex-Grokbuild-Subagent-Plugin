@@ -67,7 +67,7 @@ class RunnerTests(unittest.TestCase):
         descendant = self.home / f"{mode}.pid"
         command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
         environment = {"HOME": os.fspath(self.home), "FAKE_ACP_MODE": mode, "FAKE_ACP_FRAMES": os.fspath(frames), "FAKE_ACP_DESCENDANT_PID": os.fspath(descendant)}
-        with mock.patch.object(runner, "ACP_COMMAND", command), mock.patch.object(runner, "GROK_BIN", Path(os.sys.executable)), mock.patch.object(runner, "_new_probe", return_value=probe), mock.patch.dict(os.environ, environment, clear=False):
+        with mock.patch.object(runner, "SANDBOX_EXEC", None), mock.patch.object(runner, "ACP_COMMAND", command), mock.patch.object(runner, "GROK_BIN", Path(os.sys.executable)), mock.patch.object(runner, "_new_probe", return_value=probe), mock.patch.dict(os.environ, environment, clear=False):
             result = runner.execute(tool_mode, {"root": os.fspath(root or self.root), "prompt": prompt}, token)
         if descendant.exists():
             pid = int(descendant.read_text(encoding="ascii"))
@@ -84,9 +84,13 @@ class RunnerTests(unittest.TestCase):
         return False
 
     def test_exact_acp_command_and_no_old_argv(self) -> None:
-        self.assertEqual(runner.ACP_COMMAND, ["/Users/andrewgordon/.grok/bin/grok", "agent", "--no-leader", "--always-approve", "stdio"])
+        grok = Path.home() / ".grok/bin/grok"
+        self.assertEqual(runner.GROK_BIN, grok)
+        self.assertEqual(runner.ACP_COMMAND, [str(grok), "agent", "--no-leader", "--always-approve", "stdio"])
         self.assertNotIn("--prompt-file", runner.ACP_COMMAND)
         self.assertNotIn("--output-format", runner.ACP_COMMAND)
+        source = Path(runner.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("/Users/andrewgordon/.grok/bin/grok", source)
 
     def test_review_root_is_canonical_git_top_and_selects_probe(self) -> None:
         self.assertEqual(runner.validate_review_root(self.root), self.root.resolve())
@@ -269,10 +273,12 @@ class RunnerTests(unittest.TestCase):
             if process.stderr is not None:
                 process.stderr.close()
 
-    def test_user_prompt_exact_cap_is_accepted_and_cap_plus_one_is_rejected_before_spawn(self) -> None:
-        from bridge.contracts import MAX_PROMPT_BYTES
+    def test_user_prompt_injected_cap_is_accepted_and_cap_plus_one_is_rejected_before_spawn(self) -> None:
+        from bridge import contracts
 
-        exact = "p" * MAX_PROMPT_BYTES
+        prompt_limit = 8
+        wrapped_limit = prompt_limit + contracts.MAX_PROMPT_WRAPPER_BYTES
+        exact = "p" * prompt_limit
         spawned: list[object] = []
         command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
         environment = {
@@ -288,7 +294,11 @@ class RunnerTests(unittest.TestCase):
             spawned.append(process)
             return process
 
-        with mock.patch.object(runner, "ACP_COMMAND", command), mock.patch.object(
+        with mock.patch.object(contracts, "MAX_PROMPT_BYTES", prompt_limit), mock.patch.object(
+            runner, "MAX_WRAPPED_PROMPT_BYTES", wrapped_limit
+        ), mock.patch.object(runner.acp, "MAX_WRAPPED_PROMPT_BYTES", wrapped_limit), mock.patch.object(
+            runner, "SANDBOX_EXEC", None
+        ), mock.patch.object(runner, "ACP_COMMAND", command), mock.patch.object(
             runner, "GROK_BIN", Path(sys.executable)
         ), mock.patch.object(runner, "_new_probe", return_value=Probe()), mock.patch.object(
             runner, "_spawn", side_effect=capture_spawn
@@ -299,7 +309,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(rejected, {"outcome": "error", "code": "INVALID_INPUT", "result": None, "artifacts": None})
         self.assertEqual(len(spawned), 1)
         generated = Path(accepted["artifacts"]["prompt"]).read_bytes()
-        self.assertGreater(len(generated), MAX_PROMPT_BYTES)
+        self.assertGreater(len(generated), prompt_limit)
+        self.assertLessEqual(len(generated), wrapped_limit)
 
     def test_cancellation_returns_typed_failure_and_reaps(self) -> None:
         token = runner.CancellationToken()
@@ -329,6 +340,108 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("GROK_SANDBOX", task)
         self.assertEqual(review["GROKBUILD_SUBAGENT_CHILD"], "1")
         self.assertEqual(task["KEEP"], "yes")
+
+    def test_review_command_wraps_child_with_fixed_outer_root_write_deny(self) -> None:
+        special_root = self.home / 'repo-😀"\\\n\t\r\x01\x7f'
+        special_root.mkdir()
+        child = ["/Users/example/.grok/bin/grok", "agent", "stdio"]
+        git_dirs = (self.root / ".git", self.root / ".git")
+        wrapped = runner._sandbox_command(child, special_root, "review", git_dirs=git_dirs)
+        self.assertEqual(wrapped[0], os.fspath(runner.SANDBOX_EXEC))
+        self.assertEqual(
+            wrapped[1:7],
+            [
+                "-D",
+                f"{runner._SANDBOX_ROOT_PARAM}={special_root.resolve()}",
+                "-D",
+                f"GROKBUILD_REVIEW_GIT_DIR={git_dirs[0]}",
+                "-D",
+                f"GROKBUILD_REVIEW_GIT_COMMON_DIR={git_dirs[1]}",
+            ],
+        )
+        self.assertEqual(wrapped[7:9], ["-p", runner._REVIEW_SEATBELT_PROFILE])
+        self.assertEqual(wrapped[9:], child)
+        self.assertIn("(allow default)", runner._REVIEW_SEATBELT_PROFILE)
+        self.assertIn("(deny file-write*", runner._REVIEW_SEATBELT_PROFILE)
+        self.assertIn('(param "GROKBUILD_REVIEW_GIT_DIR")', runner._REVIEW_SEATBELT_PROFILE)
+        self.assertIn('(param "GROKBUILD_REVIEW_GIT_COMMON_DIR")', runner._REVIEW_SEATBELT_PROFILE)
+
+    def test_review_wrapper_apply_failure_maps_to_sandbox_error(self) -> None:
+        wrapper = self.home / "sandbox-exec"
+        wrapper.write_text(
+            "#!/opt/homebrew/bin/python3\n"
+            "import sys\n"
+            "sys.stderr.write('sandbox-exec: sandbox_apply: Operation not permitted\\n')\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        command = [sys.executable, os.fspath(FAKE_ACP), "agent", "stdio"]
+        with mock.patch.object(runner, "SANDBOX_EXEC", wrapper), mock.patch.object(
+            runner, "ACP_COMMAND", command
+        ), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(
+            runner, "_new_probe", return_value=Probe()
+        ), mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
+            result = runner.execute("review", {"root": os.fspath(self.root), "prompt": "Inspect."})
+        self.assertEqual(result["outcome"], "error")
+        self.assertEqual(result["code"], "ACP_SANDBOX_ERROR")
+
+    def test_review_wrapper_profile_failure_maps_to_sandbox_error(self) -> None:
+        wrapper = self.home / "sandbox-exec"
+        wrapper.write_text(
+            "#!/opt/homebrew/bin/python3\n"
+            "import sys\n"
+            "sys.stderr.write('sandbox-exec: profile compilation failed\\n')\n"
+            "raise SystemExit(65)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        command = [sys.executable, os.fspath(FAKE_ACP), "agent", "stdio"]
+        with mock.patch.object(runner, "SANDBOX_EXEC", wrapper), mock.patch.object(
+            runner, "ACP_COMMAND", command
+        ), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(
+            runner, "_new_probe", return_value=Probe()
+        ), mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
+            result = runner.execute("review", {"root": os.fspath(self.root), "prompt": "Inspect."})
+        self.assertEqual(result["outcome"], "error")
+        self.assertEqual(result["code"], "ACP_SANDBOX_ERROR")
+
+    def test_sandbox_exec_marker_after_initialize_is_not_wrapper_failure(self) -> None:
+        transport = mock.Mock(
+            stderr=b"sandbox-exec: profile compilation failed\n",
+            transcript=b'{"jsonrpc":"2.0","id":1,"result":{}}\n',
+        )
+        self.assertFalse(runner._sandbox_wrapper_failed(transport))
+
+    def test_sandbox_exec_parameter_diagnostics_map_to_sandbox_error(self) -> None:
+        for diagnostic in (
+            b"sandbox-exec: unbound variable: GROKBUILD_REVIEW_ROOT\n",
+            b"sandbox-exec: invalid data type of path filter; expected pattern, got boolean\n",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                transport = mock.Mock(stderr=diagnostic, transcript=b"")
+                self.assertEqual(runner._sandbox_wrapper_failed(transport), "ACP_SANDBOX_ERROR")
+
+    def test_generic_pre_initialize_child_syntax_error_is_not_wrapper_failure(self) -> None:
+        wrapper = self.home / "sandbox-exec"
+        wrapper.write_text(
+            "#!/opt/homebrew/bin/python3\n"
+            "import os\n"
+            "import sys\n"
+            "child = sys.argv[sys.argv.index('-p') + 2:]\n"
+            "os.execv(child[0], child)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        child = [sys.executable, "-c", "import sys; sys.stderr.write('syntax error: child diagnostic\\n'); raise SystemExit(1)"]
+        with mock.patch.object(runner, "SANDBOX_EXEC", wrapper), mock.patch.object(
+            runner, "ACP_COMMAND", child
+        ), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(
+            runner, "_new_probe", return_value=Probe()
+        ), mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
+            result = runner.execute("review", {"root": os.fspath(self.root), "prompt": "Inspect."})
+        self.assertEqual(result["outcome"], "error")
+        self.assertEqual(result["code"], "ACP_PROTOCOL_ERROR")
 
     def test_artifact_names_and_modes_are_private(self) -> None:
         with mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
@@ -363,12 +476,15 @@ class RunnerTests(unittest.TestCase):
             runner.MCP_TOOL_TIMEOUT_SEC,
         )
 
-    def test_wrapped_prompt_bound_accounts_for_fixed_mode_instruction(self) -> None:
-        from bridge.contracts import MAX_PROMPT_BYTES, MAX_WRAPPED_PROMPT_BYTES, build_prompt
+    def test_wrapped_prompt_bound_accounts_for_fixed_mode_instruction_with_injected_limit(self) -> None:
+        from bridge import contracts
 
-        wrapped = build_prompt("review", "p" * MAX_PROMPT_BYTES).encode("utf-8")
-        self.assertGreater(len(wrapped), MAX_PROMPT_BYTES)
-        self.assertLessEqual(len(wrapped), MAX_WRAPPED_PROMPT_BYTES)
+        prompt_limit = 8
+        wrapped_limit = prompt_limit + contracts.MAX_PROMPT_WRAPPER_BYTES
+        with mock.patch.object(contracts, "MAX_PROMPT_BYTES", prompt_limit):
+            wrapped = contracts.build_prompt("review", "p" * prompt_limit).encode("utf-8")
+        self.assertGreater(len(wrapped), prompt_limit)
+        self.assertLessEqual(len(wrapped), wrapped_limit)
 
     def test_pre_run_prompt_failure_has_no_artifacts(self) -> None:
         with mock.patch.object(runner, "build_prompt", side_effect=runner.BridgeFailure("INVALID_INPUT", "bad prompt")):
@@ -391,9 +507,20 @@ class RunnerTests(unittest.TestCase):
 
     def test_missing_child_binary_maps_to_grok_exec_error(self) -> None:
         missing = self.home / "missing-grok"
-        with mock.patch.object(runner, "ACP_COMMAND", [os.fspath(missing)]), mock.patch.object(
-            runner, "GROK_BIN", missing
-        ), mock.patch.dict(os.environ, {"HOME": os.fspath(self.home)}, clear=False):
+        wrapper = self.home / "sandbox-exec"
+        wrapper.write_text(
+            "#!/opt/homebrew/bin/python3\n"
+            "import sys\n"
+            f"sys.stderr.write(\"sandbox-exec: execvp() of '{missing}' failed: No such file or directory\\n\")\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+        with mock.patch.object(runner, "SANDBOX_EXEC", wrapper), mock.patch.object(
+            runner, "ACP_COMMAND", [os.fspath(missing)]
+        ), mock.patch.object(runner, "GROK_BIN", missing), mock.patch.dict(
+            os.environ, {"HOME": os.fspath(self.home)}, clear=False
+        ):
             result = runner.execute("review", {"root": os.fspath(self.root), "prompt": "Inspect."})
         self.assertEqual(result["outcome"], "error")
         self.assertEqual(result["code"], "GROK_EXEC_ERROR")
@@ -422,13 +549,6 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result["outcome"], "error")
                 self.assertEqual(result["code"], "INVALID_INPUT")
                 self.assertIsNone(result["artifacts"])
-
-    def test_late_stderr_overflow_is_private_and_typed(self) -> None:
-        result = self.run_fake("stderr_late")
-        self.assertEqual(result["outcome"], "error")
-        self.assertEqual(result["code"], "OUTPUT_OVERFLOW")
-        self.assertNotIn("e" * 256, json.dumps(result))
-        self.assertTrue(Path(result["artifacts"]["stderr"]).exists())
 
     def test_disconnect_alias_cancels_and_reaps_the_child(self) -> None:
         token = runner.CancellationToken()

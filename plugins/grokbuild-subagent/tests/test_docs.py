@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = PLUGIN_ROOT.parents[1]
 README = PLUGIN_ROOT / "README.md"
 MCP = PLUGIN_ROOT / ".mcp.json"
 FIXTURE = PLUGIN_ROOT / "tests" / "fixtures" / "codex-mcp-get.json"
@@ -38,7 +40,7 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(server["tool_timeout_sec"], 300)
 
     def test_policy_checker_passes_observable_fixture(self) -> None:
-        completed = subprocess.run(["/opt/homebrew/bin/python3", os.fspath(POLICY), os.fspath(FIXTURE)], capture_output=True, text=True, check=False)
+        completed = subprocess.run([sys.executable, os.fspath(POLICY), os.fspath(FIXTURE)], capture_output=True, text=True, check=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip(), "policy: PASS")
 
@@ -55,7 +57,7 @@ class DocumentationTests(unittest.TestCase):
 
     def test_smoke_covers_protocol_cancellation_and_cleanup_matrix(self) -> None:
         completed = subprocess.run(
-            ["/opt/homebrew/bin/python3", os.fspath(PLUGIN_ROOT / "scripts" / "mcp_smoke.py")],
+            [sys.executable, os.fspath(PLUGIN_ROOT / "scripts" / "mcp_smoke.py")],
             capture_output=True,
             text=True,
             check=False,
@@ -69,6 +71,25 @@ class DocumentationTests(unittest.TestCase):
         self.assertTrue(acp["cleanup"]["pipes_closed"])
         self.assertTrue(acp["cleanup"]["stderr_reader_joined"])
         self.assertTrue(acp["cleanup"]["process_group_gone"])
+
+    def test_portable_active_mirrors_and_historical_retention(self) -> None:
+        requirements = {
+            "AGENTS.md": ("plugins/grokbuild-subagent/scripts/launch_server.sh", "GROKBUILD_PYTHON"),
+            "docs/superpowers/specs/2026-07-11-grokbuild-acp-bridge-design.md": ("./scripts/launch_server.sh", 'Path.home() / ".grok/bin/grok"', "No live Grok acceptance is required"),
+            "docs/superpowers/plans/2026-07-11-grokbuild-acp-bridge.md": ("packaging portability and optional native acceptance", "Do not run live Grok by default"),
+            "plugins/grokbuild-subagent/README.md": ("./scripts/launch_server.sh", 'Path.home() / ".grok/bin/grok"', "never invoke live Grok"),
+            "plugins/grokbuild-subagent/.mcp.json": ("./scripts/launch_server.sh", '"cwd": "."'),
+        }
+        for relative, markers in requirements.items():
+            text = (REPO_ROOT / relative).read_text(encoding="utf-8")
+            for marker in markers:
+                self.assertIn(marker, text, f"{relative}: {marker}")
+            self.assertNotIn("/Users/andrewgordon", text)
+        for relative in (
+            "docs/superpowers/specs/2026-07-10-grok-codex-plugin-repository-design.md",
+            "docs/superpowers/plans/2026-07-10-grokbuild-mcp-subagent-bridge.md",
+        ):
+            self.assertIn("Historical / superseded", (REPO_ROOT / relative).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

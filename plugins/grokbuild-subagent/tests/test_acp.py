@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import importlib
 import json
 import os
@@ -78,6 +79,59 @@ class ACPClientTests(unittest.TestCase):
         self.assertIsNotNone(process.poll())
         with self.assertRaises(OSError):
             os.killpg(process.pid, 0)
+
+    def memory_transport(self, stdout: bytes = b"", *, max_transcript_bytes: int = 1_024) -> Any:
+        class MemoryProcess:
+            def __init__(self) -> None:
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(stdout)
+                self.stderr = io.BytesIO()
+
+            def poll(self) -> int:
+                return 0
+
+        return self.acp.SubprocessTransport(
+            MemoryProcess(),
+            max_frame_bytes=1_024,
+            max_transcript_bytes=max_transcript_bytes,
+        )
+
+    def test_exact_transport_capacity_constants(self) -> None:
+        self.assertEqual(self.acp.MAX_FRAME_BYTES, 67_108_864)
+        self.assertEqual(self.acp.MAX_PROMPT_BYTES, 33_554_432)
+        self.assertEqual(self.acp.MAX_PROMPT_BYTES, self.acp.MAX_FRAME_BYTES // 2)
+        self.assertEqual(self.acp.MAX_TRANSCRIPT_BYTES, 1_073_741_824)
+        self.assertFalse(hasattr(self.acp, "MAX_STDERR_BYTES"))
+        self.assertFalse(hasattr(self.acp, "MAX_FINAL_MESSAGE_CHARS"))
+        self.assertFalse(hasattr(self.acp, "MAX_EVENT_SUMMARIES"))
+
+    def test_wire_json_encodes_utf8_directly(self) -> None:
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.readline()"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+        transport = self.acp.SubprocessTransport(process, max_transcript_bytes=1_024)
+        try:
+            transport.send({"jsonrpc": "2.0", "method": "probe", "params": {"text": "café"}})
+            self.assertIn("café".encode("utf-8"), transport.transcript)
+            self.assertNotIn(b"caf\\u00e9", transport.transcript)
+        finally:
+            transport.close()
+            transport.join(1)
+            process.wait(timeout=1)
+
+    def test_wire_json_rejects_lone_surrogate_as_typed_protocol_error(self) -> None:
+        transport = self.memory_transport()
+        try:
+            with self.assertRaises(self.acp.ACPError) as raised:
+                transport.send({"jsonrpc": "2.0", "id": "\ud800", "result": {}})
+            self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+        finally:
+            transport.close()
+            transport.join(1)
 
     def test_success_uses_exact_acp_v1_frames_and_projects_safe_result(self) -> None:
         process, transport = self.spawn()
@@ -222,8 +276,11 @@ class ACPClientTests(unittest.TestCase):
         with self.assertRaises(self.acp.ACPError) as raised:
             self.client(process, transport).run("inspect target")
         self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
-        frames = [json.loads(line) for line in self.frames.read_text(encoding="utf-8").splitlines()]
-        errors = [frame for frame in frames if frame.get("id") == "reverse-1"]
+        # The client raises immediately after sending the response; inspect
+        # the transport-owned transcript rather than racing the fixture's
+        # post-response record before process cleanup.
+        frames = [json.loads(line) for line in transport.transcript.splitlines()]
+        errors = [frame for frame in frames if frame.get("id") == "reverse-1" and "error" in frame]
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0]["jsonrpc"], "2.0")
         self.assertIn("error", errors[0])
@@ -235,6 +292,65 @@ class ACPClientTests(unittest.TestCase):
                 self.client(process, transport).run("inspect target")
             self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
             self.assert_process_stopped(process)
+
+    def test_permission_before_active_prompt_is_protocol_error_without_answer_or_prompt(self) -> None:
+        permission = {
+            "jsonrpc": "2.0",
+            "id": "permission-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": None,
+                "toolCall": {"toolCallId": "tool-1"},
+                "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+            },
+        }
+
+        class SequenceTransport(self.acp.ACPTransport):
+            def __init__(self, responses: list[dict[str, object]]) -> None:
+                self.responses = list(responses)
+                self.sent: list[dict[str, object]] = []
+                self.closed = False
+
+            def send(self, message: dict[str, object]) -> None:
+                self.sent.append(message)
+
+            def receive(self, deadline: float) -> dict[str, object]:
+                return self.responses.pop(0)
+
+            def close(self) -> None:
+                self.closed = True
+
+        cases = {
+            "before_initialize": [
+                permission,
+                {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+            ],
+            "before_session_new": [
+                {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                permission,
+                {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session-1"}},
+                {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+            ],
+        }
+        for phase, responses in cases.items():
+            with self.subTest(phase=phase):
+                transport = SequenceTransport(responses)
+                client = self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 1)
+                with self.assertRaises(self.acp.ACPError) as raised:
+                    client.run("inspect target")
+                self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+                self.assertFalse(
+                    any(frame.get("id") == "permission-1" and "result" in frame for frame in transport.sent)
+                )
+                self.assertFalse(any(frame.get("method") == "session/prompt" for frame in transport.sent))
+                if phase == "before_initialize":
+                    self.assertFalse(any(frame.get("method") == "session/new" for frame in transport.sent))
+                else:
+                    self.assertEqual(sum(frame.get("method") == "session/new" for frame in transport.sent), 1)
+                self.assertTrue(transport.closed)
+                self.assertFalse(client._running)
 
     def test_invalid_session_update_discriminator_is_protocol_error(self) -> None:
         process, transport = self.spawn("invalid_discriminator")
@@ -270,12 +386,12 @@ class ACPClientTests(unittest.TestCase):
         )
         self.assert_process_stopped(process)
 
-    def test_event_projection_accepts_1024_and_rejects_1025th_summary(self) -> None:
+    def test_projection_does_not_cap_final_chunks_or_event_summaries(self) -> None:
         class MatrixTransport(self.acp.ACPTransport):
             def __init__(self, update_count: int) -> None:
                 update = {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "x"},
+                    "content": {"type": "text", "text": "123456789"},
                 }
                 self.responses: list[dict[str, object]] = [
                     {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
@@ -297,17 +413,13 @@ class ACPClientTests(unittest.TestCase):
             def receive(self, deadline: float) -> dict[str, object]:
                 return self.responses.pop(0)
 
-        accepted = self.acp.ACPClient(transport=MatrixTransport(1024), deadline=time.monotonic() + 5)
+        accepted = self.acp.ACPClient(transport=MatrixTransport(1_100), deadline=time.monotonic() + 5)
         try:
             result = accepted.run("probe")
         except self.acp.ACPError as exc:
-            self.fail(f"1024 valid mapped summaries should be accepted: {exc.code}")
-        self.assertEqual(len(result.event_summaries), 1024)
-
-        rejected = self.acp.ACPClient(transport=MatrixTransport(1025), deadline=time.monotonic() + 5)
-        with self.assertRaises(self.acp.ACPError) as raised:
-            rejected.run("probe")
-        self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+            self.fail(f"valid mapped summaries and final chunks should be accepted: {exc.code}")
+        self.assertEqual(len(result.event_summaries), 1_100)
+        self.assertEqual(result.final_message, "123456789" * 1_100)
 
     def test_all_official_unprojected_session_updates_are_validated_and_discarded(self) -> None:
         process, transport = self.spawn("official_updates")
@@ -597,9 +709,111 @@ class ACPClientTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
         self.assert_process_stopped(process)
 
+    def test_partial_stdout_chunk_is_charged_before_frame_completion(self) -> None:
+        partial = b'{"jsonrpc":"2.0"'
+        transport = self.memory_transport(partial, max_transcript_bytes=len(partial) - 1)
+        try:
+            with self.assertRaises(self.acp.ACPError) as raised:
+                transport.receive(time.monotonic() + 1)
+            self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+        finally:
+            transport.close()
+            transport.join(1)
+
+    def test_co_read_frames_are_charged_before_return_without_double_counting(self) -> None:
+        first = {"jsonrpc": "2.0", "id": 1, "result": {}}
+        second = {"jsonrpc": "2.0", "id": 2, "result": {}}
+        first_raw = (json.dumps(first, separators=(",", ":")) + "\n").encode("utf-8")
+        second_raw = (json.dumps(second, separators=(",", ":")) + "\n").encode("utf-8")
+        payload = first_raw + second_raw
+
+        transport = self.memory_transport(payload, max_transcript_bytes=len(payload) - 1)
+        try:
+            with self.assertRaises(self.acp.ACPError) as raised:
+                transport.receive(time.monotonic() + 1)
+            self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+        finally:
+            transport.close()
+            transport.join(1)
+
+        transport = self.memory_transport(payload, max_transcript_bytes=len(payload))
+        try:
+            self.assertEqual(transport.receive(time.monotonic() + 1), first)
+            self.assertEqual(transport.receive(time.monotonic() + 1), second)
+            self.assertFalse(transport.overflowed)
+            self.assertEqual(transport.transcript, payload)
+        finally:
+            transport.close()
+            transport.join(1)
+
+    def test_send_receive_and_stderr_share_one_exact_byte_budget(self) -> None:
+        message = {"jsonrpc": "2.0", "id": 1, "method": "probe"}
+        response = {"jsonrpc": "2.0", "id": 1, "result": {}}
+        outgoing = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        incoming = (json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        stderr = b"err"
+        script = (
+            "import sys;"
+            "sys.stdin.buffer.readline();"
+            f"sys.stdout.buffer.write({incoming!r});sys.stdout.buffer.flush();"
+            f"sys.stderr.buffer.write({stderr!r});sys.stderr.buffer.flush()"
+        )
+
+        def start(limit: int) -> tuple[subprocess.Popen[bytes], Any]:
+            process = subprocess.Popen(
+                [sys.executable, "-c", script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+            )
+            return process, self.acp.SubprocessTransport(
+                process,
+                max_frame_bytes=1_024,
+                max_transcript_bytes=limit,
+            )
+
+        exact = len(outgoing) + len(incoming) + len(stderr)
+        process, transport = start(exact)
+        try:
+            transport.send(message)
+            self.assertEqual(transport.receive(time.monotonic() + 1), response)
+            process.wait(timeout=1)
+            transport.join(1)
+            self.assertFalse(transport.overflowed)
+            self.assertEqual(transport.transcript, outgoing + incoming)
+            self.assertEqual(transport.stderr, stderr)
+        finally:
+            transport.close()
+            transport.join(1)
+
+        process, transport = start(exact - 1)
+        try:
+            transport.send(message)
+            error = None
+            try:
+                transport.receive(time.monotonic() + 1)
+            except self.acp.ACPError as exc:
+                error = exc
+            process.wait(timeout=1)
+            transport.join(1)
+            if error is None:
+                with self.assertRaises(self.acp.ACPError) as raised:
+                    transport.receive(time.monotonic() + 1)
+                error = raised.exception
+            self.assertEqual(error.code, "OUTPUT_OVERFLOW")
+            self.assertTrue(transport.overflowed)
+        finally:
+            transport.close()
+            transport.join(1)
+
     def test_oversized_frame_and_stderr_are_output_overflow(self) -> None:
         for mode in ("oversized_frame", "stderr_over"):
             process, transport = self.spawn(mode)
+            if mode == "oversized_frame":
+                transport.max_frame_bytes = 1_024
+            else:
+                transport.max_transcript_bytes = 2_048
             with self.assertRaises(self.acp.ACPError) as raised:
                 self.client(process, transport).run("inspect target")
             self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
@@ -607,10 +821,53 @@ class ACPClientTests(unittest.TestCase):
 
     def test_late_stderr_overflow_overrides_prompt_success(self) -> None:
         process, transport = self.spawn("stderr_late")
+        transport.max_transcript_bytes = 2_048
         with self.assertRaises(self.acp.ACPError) as raised:
             self.client(process, transport).run("inspect target")
         self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
         self.assert_process_stopped(process)
+
+    def test_cleanup_drains_stderr_before_close_and_preserves_late_overflow(self) -> None:
+        events: list[str] = []
+
+        class LateStderrTransport(self.acp.ACPTransport):
+            stderr = b"late"
+
+            def __init__(self) -> None:
+                self.closed = False
+                self.overflowed = False
+
+            def close(self) -> None:
+                events.append("close")
+                self.closed = True
+
+            def join(self, timeout: float) -> None:
+                events.append("join")
+                if not self.closed:
+                    self.overflowed = True
+
+        class ExitedProcess:
+            pid = None
+            stdin = io.BytesIO()
+            stdout = None
+            stderr = None
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float) -> int:
+                return 0
+
+        transport = LateStderrTransport()
+        client = self.acp.ACPClient(
+            transport=transport,
+            process=ExitedProcess(),
+            deadline=time.monotonic() + 1,
+        )
+        with self.assertRaises(self.acp.ACPError) as raised:
+            client._cleanup(True)
+        self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+        self.assertEqual(events[:2], ["join", "close"])
 
     def test_callback_only_cancellation_token_does_not_signal_process(self) -> None:
         token = self.acp.CancellationToken()
@@ -671,7 +928,7 @@ class ACPClientTests(unittest.TestCase):
         self.assert_process_stopped(process)
         self.assertFalse(self.frames.exists())
 
-    def test_stderr_artifact_is_private_and_bounded(self) -> None:
+    def test_stderr_artifact_is_private(self) -> None:
         process, transport = self.spawn()
         result = self.client(process, transport).run("inspect target")
         self.assertEqual(result.stop_reason, "end_turn")

@@ -1,0 +1,43 @@
+name: macOS offline validation
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate plugin packaging
+        run: python .github/scripts/validate_plugin.py plugins/grokbuild-subagent
+      - name: Run complete offline unit suite once
+        working-directory: plugins/grokbuild-subagent
+        run: python -m unittest discover -s tests -v
+      - name: Run policy checker
+        working-directory: plugins/grokbuild-subagent
+        run: python scripts/check_plugin_policy.py tests/fixtures/codex-mcp-get.json
+      - name: Run MCP smoke
+        working-directory: plugins/grokbuild-subagent
+        run: python scripts/mcp_smoke.py
+      - name: Check committed event diff hygiene
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git diff --check --no-ext-diff "$BASE_SHA" "$HEAD_SHA"
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            git diff --check --no-ext-diff "$BEFORE_SHA" "$GITHUB_SHA"
+          else
+            git diff --check --no-ext-diff "$GITHUB_SHA^" "$GITHUB_SHA"
+          fi

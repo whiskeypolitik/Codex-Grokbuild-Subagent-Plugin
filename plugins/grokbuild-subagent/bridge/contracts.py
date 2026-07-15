@@ -9,18 +9,15 @@ from typing import Any, Literal
 
 
 MAX_ROOT_BYTES = 4_096
-MAX_PROMPT_BYTES = 65_536
+MAX_FRAME_BYTES = 67_108_864
+MAX_PROMPT_BYTES = MAX_FRAME_BYTES // 2
 _REVIEW_INSTRUCTION = "Execution mode: review. Inspect only; do not modify the repository."
 _TASK_INSTRUCTION = "Execution mode: task. Make only the requested changes in this clean linked worktree."
 MAX_PROMPT_WRAPPER_BYTES = max(
     len(_REVIEW_INSTRUCTION.encode("utf-8")), len(_TASK_INSTRUCTION.encode("utf-8"))
 ) + 2
 MAX_WRAPPED_PROMPT_BYTES = MAX_PROMPT_BYTES + MAX_PROMPT_WRAPPER_BYTES
-MAX_FRAME_BYTES = 262_144
-MAX_TRANSCRIPT_BYTES = 1_048_576
-MAX_STDERR_BYTES = 262_144
-MAX_FINAL_MESSAGE_CHARS = 8_192
-MAX_EVENT_SUMMARIES = 1024
+MAX_TRANSCRIPT_BYTES = 1_073_741_824
 MAX_CHANGED_FILES = 1_024
 
 FAILURE_CODES = frozenset(
@@ -156,7 +153,7 @@ def _contains_control(value: str, *, allow_newlines: bool) -> bool:
     return any(ord(char) < 32 and ord(char) not in allowed for char in value)
 
 
-def _validate_text(value: Any, *, name: str, max_bytes: int, allow_newlines: bool = False) -> str:
+def _validate_text(value: Any, *, name: str, max_bytes: int | None, allow_newlines: bool = False) -> str:
     if not isinstance(value, str):
         raise _input_failure(f"{name} must be a string")
     if not value:
@@ -167,7 +164,7 @@ def _validate_text(value: Any, *, name: str, max_bytes: int, allow_newlines: boo
         encoded = value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise _input_failure(f"{name} is not valid UTF-8") from exc
-    if len(encoded) > max_bytes:
+    if max_bytes is not None and len(encoded) > max_bytes:
         raise _input_failure(f"{name} exceeds its byte bound")
     lowered = value.casefold()
     if any(marker in lowered for marker in _CREDENTIAL_MARKERS):
@@ -247,13 +244,11 @@ def _validate_completion(completion: Any) -> ACPCompletion:
         _validate_text(
             completion.final_message,
             name="final message",
-            max_bytes=MAX_FINAL_MESSAGE_CHARS * 4,
+            max_bytes=None,
             allow_newlines=True,
         )
-        if len(completion.final_message) > MAX_FINAL_MESSAGE_CHARS:
-            raise _input_failure("final message exceeds its character bound")
-    if not isinstance(completion.event_summaries, tuple) or len(completion.event_summaries) > MAX_EVENT_SUMMARIES:
-        raise _input_failure("event summaries exceed their bound")
+    if not isinstance(completion.event_summaries, tuple):
+        raise _input_failure("event summaries must be a tuple")
     for event in completion.event_summaries:
         _validate_event(event)
     if not isinstance(completion.changed_files, tuple) or len(completion.changed_files) > MAX_CHANGED_FILES:
@@ -317,14 +312,11 @@ __all__ = [
     "EventSummary",
     "FAILURE_CODES",
     "MAX_CHANGED_FILES",
-    "MAX_EVENT_SUMMARIES",
-    "MAX_FINAL_MESSAGE_CHARS",
     "MAX_FRAME_BYTES",
     "MAX_PROMPT_BYTES",
     "MAX_PROMPT_WRAPPER_BYTES",
     "MAX_WRAPPED_PROMPT_BYTES",
     "MAX_ROOT_BYTES",
-    "MAX_STDERR_BYTES",
     "MAX_TRANSCRIPT_BYTES",
     "ToolInput",
     "build_prompt",

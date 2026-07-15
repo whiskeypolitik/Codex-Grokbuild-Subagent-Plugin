@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import ctypes
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -30,7 +31,7 @@ from .contracts import (
 )
 
 
-GROK_BIN = Path("/Users/andrewgordon/.grok/bin/grok")
+GROK_BIN = Path.home() / ".grok/bin/grok"
 ACP_COMMAND = [str(GROK_BIN), "agent", "--no-leader", "--always-approve", "stdio"]
 MCP_TOOL_TIMEOUT_SEC = 300
 DEFAULT_WALL_TIMEOUT_SEC = 240
@@ -42,6 +43,24 @@ SANDBOX_CHECK_NO_REPORT = 1 << 30
 
 _ARTIFACT_DIR_MODE = 0o700
 _ARTIFACT_FILE_MODE = 0o600
+SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+_SANDBOX_ROOT_PARAM = "GROKBUILD_REVIEW_ROOT"
+_REVIEW_SEATBELT_PROFILE = (
+    '(version 1) (allow default) '
+    '(deny file-write* '
+    '(subpath (param "GROKBUILD_REVIEW_ROOT")) '
+    '(subpath (param "GROKBUILD_REVIEW_GIT_DIR")) '
+    '(subpath (param "GROKBUILD_REVIEW_GIT_COMMON_DIR")) '
+    '(with no-log))'
+)
+_SANDBOX_EXEC_PROFILE_LINES = (
+    re.compile(rb"^sandbox-exec: sandbox_apply: .+$"),
+    re.compile(rb"^sandbox-exec: profile compilation failed(?:: .*)?$"),
+    re.compile(rb"^sandbox-exec: syntax error: .+$"),
+    re.compile(rb"^sandbox-exec: unbound variable: .+$"),
+    re.compile(rb"^sandbox-exec: invalid data type of path filter; expected pattern, got .+$"),
+)
+_SANDBOX_EXECVP_LINE = re.compile(rb"^sandbox-exec: execvp\(\) of '([^'\r\n]+)' failed(?:: .*)?$")
 _RUNS_RELATIVE = Path("Library") / "Application Support" / "grokbuild-subagent" / "runs"
 _PRE_RUN_FAILURE_CODES = frozenset({"INVALID_INPUT", "INVALID_ROOT", "INVALID_WORKTREE"})
 
@@ -361,21 +380,79 @@ def _platform_sandbox_check(pid: int, operation: str, path: str) -> int:
     return int(function(int(pid), os.fsencode(operation), filter_type, ctypes.c_char_p(os.fsencode(path))))
 
 
+def _git_control_paths(root: Path) -> tuple[Path, Path]:
+    paths: list[Path] = []
+    for argument in ("--git-dir", "--git-common-dir"):
+        value = Path(_git_text(root, "rev-parse", argument))
+        if not value.is_absolute():
+            value = root / value
+        try:
+            paths.append(value.resolve(strict=True))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise _failure("ACP_SANDBOX_ERROR", "Git control directory is invalid") from exc
+    return paths[0], paths[1]
+
+
+def _sandbox_command(
+    command: list[str],
+    root: Path,
+    mode: str,
+    *,
+    git_dirs: tuple[Path, Path] | None = None,
+) -> list[str]:
+    if mode != "review" or SANDBOX_EXEC is None:
+        return list(command)
+    git_dir, git_common_dir = git_dirs or _git_control_paths(root)
+    return [
+        os.fspath(SANDBOX_EXEC),
+        "-D",
+        f"{_SANDBOX_ROOT_PARAM}={os.fspath(root)}",
+        "-D",
+        f"GROKBUILD_REVIEW_GIT_DIR={os.fspath(git_dir)}",
+        "-D",
+        f"GROKBUILD_REVIEW_GIT_COMMON_DIR={os.fspath(git_common_dir)}",
+        "-p",
+        _REVIEW_SEATBELT_PROFILE,
+        *command,
+    ]
+
+
+def _sandbox_wrapper_failed(transport: Any, expected_child: str | None = None) -> str | None:
+    # A Grok process can write arbitrary stderr after it starts. Only classify
+    # a deterministic sandbox-exec diagnostic that occurred before initialize.
+    for raw in bytes(getattr(transport, "transcript", b"")).splitlines():
+        try:
+            message = json.loads(raw)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if isinstance(message, dict) and message.get("id") == 1 and "result" in message:
+            return None
+    for line in bytes(getattr(transport, "stderr", b"")).splitlines():
+        if any(pattern.fullmatch(line) for pattern in _SANDBOX_EXEC_PROFILE_LINES):
+            return "ACP_SANDBOX_ERROR"
+        match = _SANDBOX_EXECVP_LINE.fullmatch(line)
+        if match is not None and expected_child is not None and match.group(1) == os.fsencode(expected_child):
+            return "GROK_EXEC_ERROR"
+    return None
+
+
 def _spawn(
     command: list[str],
     root: Path,
     mode: str,
+    *,
+    environment: dict[str, str] | None = None,
 ) -> subprocess.Popen[bytes]:
     try:
         return subprocess.Popen(
-            command,
+            _sandbox_command(command, root, mode),
             shell=False,
             cwd=os.fspath(root),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            env=_child_environment(mode),
+            env=environment if environment is not None else _child_environment(mode),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise _failure("GROK_EXEC_ERROR", "ACP child could not be launched") from exc
@@ -441,13 +518,14 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
         run_dir = create_run()
         artifacts = _artifact_paths(run_dir)
         _write_private(Path(artifacts["prompt"]), prompt_bytes)
+        child_environment = _child_environment(mode)
         if mode == "task":
             root = validate_linked_worktree(parsed.root, deadline=child_deadline)
         if time.monotonic() >= child_deadline:
             raise _failure("GROK_TIMEOUT", "child deadline expired before spawn")
         command = _command()
         provenance.update({"root": str(root), "command": command, "child_deadline": child_deadline, "host_deadline": host_deadline})
-        process = _spawn(command, root, mode)
+        process = _spawn(command, root, mode, environment=child_environment)
         try:
             process_group = os.getpgid(process.pid)
         except OSError:
@@ -472,12 +550,22 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             turn = client.run(build_prompt(mode, parsed.prompt))
         except acp.ACPError as error:
             if mode == "review":
+                wrapper_failure = _sandbox_wrapper_failed(transport, command[0])
+                if wrapper_failure == "ACP_SANDBOX_ERROR":
+                    raise _failure(wrapper_failure, "outer sandbox could not be applied") from error
+                if wrapper_failure == "GROK_EXEC_ERROR":
+                    raise _failure(wrapper_failure, "ACP child could not be launched") from error
                 try:
                     sandbox_pid.reject_fail_open_warning(transport.stderr)
                 except sandbox_pid.SandboxError as warning:
                     raise _sandbox_failure(warning) from warning
             raise _map_acp_error(error) from error
         if mode == "review":
+            wrapper_failure = _sandbox_wrapper_failed(transport, command[0])
+            if wrapper_failure == "ACP_SANDBOX_ERROR":
+                raise _failure(wrapper_failure, "outer sandbox could not be applied")
+            if wrapper_failure == "GROK_EXEC_ERROR":
+                raise _failure(wrapper_failure, "ACP child could not be launched")
             try:
                 sandbox_pid.reject_fail_open_warning(transport.stderr)
             except sandbox_pid.SandboxError as warning:

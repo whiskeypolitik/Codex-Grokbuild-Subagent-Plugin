@@ -4,11 +4,11 @@
   "disabled_reason": null,
   "transport": {
     "type": "stdio",
-    "command": "/opt/homebrew/bin/python3",
-    "args": ["-m", "bridge.server"],
+    "command": "./scripts/launch_server.sh",
+    "args": [],
     "env": null,
     "env_vars": [],
-    "cwd": "/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent"
+    "cwd": "."
   },
   "enabled_tools": ["grok_review", "grok_task"],
   "disabled_tools": null,

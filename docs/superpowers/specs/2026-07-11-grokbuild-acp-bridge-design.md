@@ -7,10 +7,10 @@ exchange is a typed error and is never retried through another transport.
 
 ## Product boundary
 
-- Production uses /opt/homebrew/bin/python3 and the Python standard library
-  only.
+- Production starts through the plugin-local POSIX launcher `./scripts/launch_server.sh`, which selects executable Python 3.10+ in the exact order `GROKBUILD_PYTHON`, `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/usr/bin/python3`, then `PATH` `python3`; production code imports only the Python standard library.
 - The public MCP surface is exactly grok_review and grok_task.
-- Every MCP call starts one fresh Grok child and one fresh ACP session.
+- Each accepted run that reaches launch starts one fresh Grok child and
+  attempts one fresh ACP session.
 - grok_review has zero outer approval prompts. grok_task has exactly one outer
   approval before spawn. The child then runs with --always-approve.
 - Grok keeps its complete normal capability surface. The bridge adds no
@@ -28,15 +28,11 @@ prompt, tool-call, cancellation, and transport guidance.
 
 ## Launch and safety
 
-Both modes run this command with shell=False, cwd=canonical_root,
-stdin/stdout/stderr pipes, and start_new_session=True:
+The plugin-local `.mcp.json` invokes `./scripts/launch_server.sh` with `cwd: .` and no machine-specific Python arguments. The launcher preserves cwd and inherited environment, reads only an optional absolute `GROKBUILD_PYTHON`, checks the exact Python candidate order above, fails before MCP startup with a concise nonzero stderr message when no candidate is compatible, and executes `python -m bridge.server` with `exec`.
 
-~~~text
-/Users/andrewgordon/.grok/bin/grok agent --no-leader --always-approve stdio
-~~~
+Both modes run `str(Path.home() / ".grok/bin/grok") agent --no-leader --always-approve stdio` with `shell=False`, `cwd=canonical_root`, stdio pipes, and `start_new_session=True`. The prompt is sent over ACP, not as a command-line argument. `runner.py` never searches `PATH` for Grok and accepts no Grok override.
 
-The prompt is sent over ACP, not as a command-line argument. The child
-environment is an overlay of the host environment:
+The child environment is an overlay of the host environment:
 
 - Review sets GROK_SANDBOX=read-only.
 - Task removes any inherited GROK_SANDBOX after the one outer approval.
@@ -61,7 +57,9 @@ not sandbox proof, and maps to `ACP_SANDBOX_ERROR`. Review always returns
 `changed_files: []` when the bytes match.
 
 Before prompt, `sandbox_pid.py` runs exactly three checks, in this order: (1)
-after spawn/PID capture, (2) after initialize+session/new, and (3) immediately before session/prompt.
+after the initialize response and before `session/new` (the child PID was
+captured at spawn), (2) after the `session/new` response, and (3) immediately
+before session/prompt.
 Every check
 binds the same live child PID and verifies that the canonical root is an
 allowed read target, the selected tracked probe file is readable, root
@@ -77,8 +75,8 @@ spawn. The bridge never creates, cleans, or promotes either mode's worktree.
 ## ACP client
 
 acp.py is a small locked client, not a large protocol state machine. A lock,
-events, and one terminal-winner field coordinate the reader, dispatcher,
-cancellation, and close paths.
+events, and one terminal-winner field coordinate synchronous stdout reads, the
+one stderr reader thread, cancellation, and close paths.
 
 ~~~python
 class ACPTransport:
@@ -93,18 +91,28 @@ class ACPClient:
 Transport requirements:
 
 - NDJSON frames are read in bounded chunks; no unbounded readline or queue.
-  MAX_FRAME_BYTES is 262144, MAX_TRANSCRIPT_BYTES is 1048576, and
-  MAX_STDERR_BYTES is 262144. Every ACP stdout/stderr stream uses incremental
-  cap+1 detection. A frame, transcript, stderr, or semantic-projection bound
-  overflow maps to `OUTPUT_OVERFLOW`; malformed known data remains
-  `ACP_PROTOCOL_ERROR`.
+  `MAX_PROMPT_BYTES` is 33554432, exactly half of `MAX_FRAME_BYTES` at
+  67108864. `MAX_TRANSCRIPT_BYTES` is 1073741824 and is one shared lifecycle
+  budget charged once for each outgoing frame byte, incoming frame byte, and
+  stderr byte. Storage grows only with observed bytes; no maximum-sized buffer
+  is preallocated. There is no independent stderr, final-message, or
+  event-summary count cap. A frame or shared lifecycle overflow maps to
+  `OUTPUT_OVERFLOW`; malformed known data remains `ACP_PROTOCOL_ERROR`.
+- Outgoing JSON uses `ensure_ascii=False` and is encoded directly as UTF-8.
 - Every request, response, and notification frame carries
   `"jsonrpc":"2.0"`. Outgoing request IDs are the integers 1, 2, and 3 for
   initialize, session/new, and session/prompt. Incoming `RequestId` values
   are only JSON null, an int64 integer, or a string; booleans, fractional
-  numbers, out-of-range integers, and other types are rejected. A response
-  ID must echo the corresponding request ID as the exact JSON value and type
-  (including null); IDs are never coerced or reused.
+  numbers, out-of-range integers, and other types are rejected. The core
+  initialize, session/new, and session/prompt responses must echo the exact
+  integer IDs 1, 2, and 3 respectively and carry an object `result` that then
+  passes method-specific validation; core IDs are never coerced. While waiting
+  for a core response, the client also accepts and ignores each novel
+  non-reserved string-ID response with an object `result` once. That extension
+  response need not correspond to an outgoing bridge request. Reserved core
+  IDs (integer or string forms of 1, 2, or 3) used as extension responses,
+  non-string extension IDs, reused extension IDs, an `error`, or a
+  missing/non-object extension `result` are `ACP_PROTOCOL_ERROR`.
 - The exact wire fixtures are:
 
   ~~~json
@@ -120,7 +128,8 @@ Transport requirements:
   `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-1"}}`,
   and `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}`.
   The client requires the initialize response protocolVersion to be the
-  integer 1 and validates every response ID before accepting its result.
+  integer 1 and validates every core or extension response under the rules
+  above before using or ignoring its result.
   `additionalDirectories` is always the empty array and `mcpServers` is
   always the honest empty array; the returned session ID is used unchanged.
 - An agent update is the exact notification shape
@@ -136,7 +145,11 @@ Transport requirements:
   response or the clipped protocol grace, returns public `ACP_POLICY_ERROR`,
   and cleans up. It never creates another approval. Unknown reverse requests
   receive one JSON-RPC error response with the echoed ID and then
-  `ACP_PROTOCOL_ERROR`.
+  `ACP_PROTOCOL_ERROR`. The implementation at commit `d944959` also requires
+  a nonempty `sessionId` equal to the established active session and accepts
+  `session/request_permission` only while the prompt is in flight; pre-session
+  or null-session requests are `ACP_PROTOCOL_ERROR` and never proceed to a
+  `session/prompt` or cancellation response.
 - InitializeResponse extension data, including any _meta value, is bounded,
   private, and ignored. No _meta.mcpServers schema or name is a dependency.
 - `session/update` projects only these safe mappings: `agent_message_chunk`
@@ -153,28 +166,34 @@ Transport requirements:
   are discarded from the public projection.
 - Unknown extension notifications are ignored after bounded private
   recording; malformed known frames and invalid session/update discriminators
-  are typed `ACP_PROTOCOL_ERROR` failures. Oversized frames and any bounded
-  transcript, stderr, or semantic-projection result map to `OUTPUT_OVERFLOW`.
+  are typed `ACP_PROTOCOL_ERROR` failures. Oversized frames and shared
+  ACP/stderr lifecycle overflow map to `OUTPUT_OVERFLOW`.
 - The client emits at most one terminal result and at most one
   session/cancel notification. Cancellation, disconnect, timeout, EOF, and
   dispatcher errors wake all waiters and enter the one cleanup path.
 - That cleanup path is universal. On a successful prompt response it never
-  sends session/cancel: it closes child stdin, waits/reaps within the
-  remaining host deadline, sends TERM to the process group if the child or a
-  descendant stays open, sends KILL if still needed, reaps, and joins the
-  stdout/stderr readers and descendant watchers. On every non-success outcome,
-  it sends session/cancel once when a session exists, waits for clipped
-  protocol grace, closes stdin, sends TERM, waits for clipped TERM grace,
-  sends KILL if needed, reaps, and joins the same readers/watchers. Every
-  wait, join, and signal uses only the original host deadline; no second clock
-  is opened.
-- stderr is drained concurrently and joins are bounded. Process-group
-  termination/reaping must leave no child descendant, open pipe, reader, or
-  watcher thread behind.
+  sends session/cancel: it closes child stdin, gives the child a brief wait
+  clipped to the remaining ACP child-lifecycle budget, sends TERM to the
+  process group if the child or a descendant stays open, sends KILL if still
+  needed, attempts a wait/reap when budget remains, joins the one stderr reader
+  thread with the remaining budget, then closes the streams. On every
+  non-success outcome, it sends session/cancel once when a session exists,
+  waits for clipped protocol grace, then follows the same close-stdin, signal,
+  bounded wait/reap, stderr-join, and stream-close path. stdout is read synchronously by the
+  caller; descendants are handled through process-group signaling, not watcher
+  threads. Receive, grace, signal, wait, and join steps do not open a second
+  lifecycle budget.
+- stderr is drained concurrently. With ordinary remaining budget, cleanup
+  tests observe the process group and descendant gone, pipes closed, and the
+  stderr reader joined. At the exact expired-budget edge, cleanup still closes
+  streams and signals the process group, but wait/reap and join receive no
+  extra time; it does not guarantee completed reap, thread exit, or pipe removal
+  before return.
 
-The child deadline is start+240 seconds and the host deadline is start+300
-seconds. No operation opens a second window; all grace and joins use remaining
-host time.
+The ACP child deadline is start+240 seconds and its child-lifecycle cleanup
+budget ends at start+300 seconds. This is not a whole-call wall-time guarantee:
+post-ACP Git/status capture, result projection, and artifact writes may finish
+later.
 
 ## Public result and private artifacts
 
@@ -186,7 +205,7 @@ The result is a small JSON-safe object:
   "code": null,
   "result": {
     "stop_reason": "end_turn",
-    "final_message": "bounded sanitized text or null",
+    "final_message": "bounded agent_message_chunk text or null",
     "event_summaries": [
       {"kind": "tool_call", "status": "completed"}
     ],
@@ -195,6 +214,10 @@ The result is a small JSON-safe object:
   "artifacts": {"result": "/.../result.json"}
 }
 ~~~
+
+The `artifacts` mapping is intentionally abbreviated in this example; a
+successful result returns safe paths for `run_dir`, `prompt`, `transcript`,
+`stderr`, `provenance`, and `result`.
 
 Event kinds are agent_message, tool_call, tool_update, and plan. Statuses are
 pending, in_progress, completed, failed, and unknown. Labels are fixed
@@ -227,19 +250,29 @@ Run artifacts stay under
 $HOME/Library/Application Support/grokbuild-subagent/runs. Each run directory
 is mode 0700; prompt.txt, transcript.ndjson, stderr.txt, provenance.json, and
 result.json are mode 0600. Only safe private artifact paths are returned.
-Raw frames, tool input/output, child output, environment values, secrets,
-session IDs, and thoughts never cross the MCP boundary. Public text and paths
-are UTF-8/control-safe and bounded (prompt 65536 bytes, final message 8192
-characters, 1024 event summaries, 1024 changed files).
+Raw frames, tool input/output, environment fields, session IDs, and thoughts
+are not exposed directly through MCP. The result is a bounded semantic
+projection: `final_message` forwards only text from `agent_message_chunk`
+content; fixed event labels/statuses and changed paths are emitted; and agent
+titles, arguments, locations, rawInput, rawOutput, and other update data are
+discarded. Because the final text is forwarded rather than comprehensively
+redacted, Grok may repeat sensitive prompt, repository, or environment content.
+Public text and paths are UTF-8/control-safe. Prompts are bounded at 33554432
+UTF-8 bytes, frames at 67108864 bytes, and the shared ACP/stderr lifecycle at
+1073741824 bytes. Final messages and event summaries have no independent count
+cap; changed files remain bounded at 1024. Public text validation rejects a
+small credential-marker list, which is a guard rather than an absolute
+no-secrets guarantee.
 
 ## Recursion guard
 
-bridge.server checks GROKBUILD_SUBAGENT_CHILD before reading stdin or serving
-initialize, tools/list, or tools/call. When present it writes the fixed
-ACP_POLICY_ERROR message to stderr, writes no JSON to stdout, and exits 78.
-This inherited marker is the only recursion proof. It works for alternate
-self-server names and does not filter unrelated MCP servers or depend on
-Grok metadata.
+bridge.server checks for a nonempty `GROKBUILD_SUBAGENT_CHILD` value before
+reading stdin or serving initialize, tools/list, or tools/call. When the marker
+is nonempty it writes the fixed ACP_POLICY_ERROR message to stderr, writes no
+JSON to stdout, and exits 78; an unset or empty value does not trigger the
+guard. This inherited marker is the only recursion proof. It works for
+alternate self-server names and does not filter unrelated MCP servers or
+depend on Grok metadata.
 
 ## Acceptance boundary
 
@@ -249,16 +282,14 @@ Implementation has exactly three gates, detailed in the paired plan:
    production stays selected and the full suite remains green. Gate 1/2 tests
    and smoke must include a successful fake peer that deliberately keeps its
    stdin/stdout open after the prompt response and spawns a descendant that
-   stays open; the assertions require the process group, descendant, pipes,
-   and reader/watcher threads all gone after the call.
+   stays open; the ordinary-budget assertions require the process group,
+   descendant, and pipes gone after the call, the one stderr reader thread
+   joined, stdout read synchronously, and no watcher threads created.
 2. Make one atomic production cutover, selecting ACP only and deleting the
    old command/parser/report/fake paths in that same commit.
-3. Reinstall and run normal live review/task acceptance. Keep one private
-   Markdown report plus the normal run artifacts. Manually record observed
-   review approvals=0 and task approvals=1; if the host does not visibly show
-   the task approval, report BLOCKED rather than infer it.
+3. Verify portable packaging with focused launcher/metadata tests, policy, MCP smoke, plugin validation, and the remote macOS offline suite. No live Grok acceptance is required for this portability-only change. The earlier ACP Gate 3 live review/task exercise is ACP-cutover evidence, not a public-readiness gate. The independent implementation review must emit the exact `RUNTIME_SEMANTIC_CHANGE`, `PORTABILITY_ONLY`, `SEMANTIC_CATEGORIES`, and `NATIVE_DECISION` fields; native acceptance is authorized only for `RUNTIME_SEMANTIC_CHANGE: YES`, `PORTABILITY_ONLY: NO`, a non-`NONE` category, written rationale, and bounded scope. A portability-only diff records `NATIVE_DECISION: NOT_RUN`; missing or contradictory fields are `NATIVE_DECISION: BLOCKED`.
 
-Live task uses an operator-created clean linked-worktree fixture. The task
+ACP-cutover evidence (non-mandatory for this portability slice): Live task uses an operator-created clean linked-worktree fixture. The task
 changes only target.txt, runs verify.py, and the operator checks the result.
 The plugin never creates or cleans that fixture. No additional product code is
 added unless live acceptance exposes a real defect.

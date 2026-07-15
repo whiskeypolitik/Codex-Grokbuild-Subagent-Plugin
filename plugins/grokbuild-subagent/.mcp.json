@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "grokbuild-subagent": {
-      "command": "/opt/homebrew/bin/python3",
-      "args": ["-m", "bridge.server"],
-      "cwd": "/Users/andrewgordon/Projects/grok-codex-plugin/plugins/grokbuild-subagent",
+      "command": "./scripts/launch_server.sh",
+      "args": [],
+      "cwd": ".",
       "enabled_tools": ["grok_review", "grok_task"],
       "default_tools_approval_mode": "prompt",
       "tools": {
