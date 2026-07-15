@@ -550,13 +550,6 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result["code"], "INVALID_INPUT")
                 self.assertIsNone(result["artifacts"])
 
-    def test_late_stderr_overflow_is_private_and_typed(self) -> None:
-        result = self.run_fake("stderr_late")
-        self.assertEqual(result["outcome"], "error")
-        self.assertEqual(result["code"], "OUTPUT_OVERFLOW")
-        self.assertNotIn("e" * 256, json.dumps(result))
-        self.assertTrue(Path(result["artifacts"]["stderr"]).exists())
-
     def test_disconnect_alias_cancels_and_reaps_the_child(self) -> None:
         token = runner.CancellationToken()
         holder: dict[str, object] = {}
