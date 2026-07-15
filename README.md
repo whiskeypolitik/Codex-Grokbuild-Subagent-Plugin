@@ -1,6 +1,6 @@
 # GrokBuild Codex Plugin
 
-GrokBuild Codex Plugin is an unofficial macOS Codex plugin that delegates a read-only review or an explicitly approved implementation task to a local GrokBuild CLI through ACP v1. This repository is currently private and unpublished and is being prepared for an eventual public beta; repository visibility, release, and publication remain separate actions requiring explicit authorization. It is designed for a trusted personal workstation and keeps bridge results small to inspect.
+GrokBuild Codex Plugin is an unofficial macOS Codex plugin that delegates a read-only review or an explicitly approved implementation task to a local GrokBuild CLI through ACP v1. This is a public source repository; no packaged release has been published. It is designed for a trusted personal workstation and keeps bridge results small to inspect.
 
 > Unofficial project: this repository is not affiliated with or endorsed by OpenAI, xAI, Codex, or Grok.
 
