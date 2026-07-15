@@ -317,7 +317,7 @@ class RunnerTests(unittest.TestCase):
         holder: dict[str, object] = {}
 
         def call() -> None:
-            holder["result"] = self.run_fake("timeout", token=token)
+            holder["result"] = self.run_fake("hang", token=token)
 
         thread = threading.Thread(target=call)
         with mock.patch("bridge.acp.PROTOCOL_GRACE_SECONDS", 0.1):
@@ -469,13 +469,6 @@ class RunnerTests(unittest.TestCase):
         value = runner._platform_sandbox_check(os.getpid(), "file-read*", "/tmp")
         self.assertIsInstance(value, int)
 
-    # Restored baseline runner coverage, reconciled to ACP-only execution.
-    def test_production_deadline_relation_is_exact(self) -> None:
-        self.assertEqual(
-            runner.DEFAULT_WALL_TIMEOUT_SEC + runner.CLEANUP_RESERVE_SEC,
-            runner.MCP_TOOL_TIMEOUT_SEC,
-        )
-
     def test_wrapped_prompt_bound_accounts_for_fixed_mode_instruction_with_injected_limit(self) -> None:
         from bridge import contracts
 
@@ -555,7 +548,7 @@ class RunnerTests(unittest.TestCase):
         holder: dict[str, object] = {}
 
         def call() -> None:
-            holder["result"] = self.run_fake("timeout", token=token)
+            holder["result"] = self.run_fake("hang", token=token)
 
         thread = threading.Thread(target=call)
         thread.start()
@@ -567,16 +560,15 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(holder["result"]["code"], "GROK_CANCELLED")
 
-    def test_scaled_timeout_finishes_before_host_deadline(self) -> None:
-        with mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.5), mock.patch.object(
-            runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.2
-        ), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", 0.3
-        ):
+    def test_work_outlives_former_deadlines_without_timeout(self) -> None:
+        with mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.01, create=True), mock.patch.object(
+            runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.005, create=True
+        ), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", 0.005, create=True):
             started = time.monotonic()
-            result = self.run_fake("timeout")
+            result = self.run_fake("delayed_success")
             elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.5)
-        self.assertEqual(result["code"], "GROK_TIMEOUT")
+        self.assertGreaterEqual(elapsed, 0.05)
+        self.assertEqual(result["outcome"], "ok")
 
     def test_review_root_rejects_missing_and_non_directory(self) -> None:
         with self.assertRaises(runner.BridgeFailure) as raised:

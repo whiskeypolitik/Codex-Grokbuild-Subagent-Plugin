@@ -1,8 +1,8 @@
-"""Bounded ACP v1 stdio client used by the Gate 1 bridge.
+"""ACP v1 stdio client used by the bridge.
 
-The module deliberately owns no production-selection logic.  It provides a
-small JSON-RPC client, a callback-only cancellation token, and deadline
-bounded process-group cleanup for the isolated bridge tests.
+The module deliberately owns no production-selection logic. It provides a
+small JSON-RPC client, a callback-only cancellation token, and bounded
+process-group cleanup after cancellation or completion.
 """
 
 from __future__ import annotations
@@ -131,7 +131,7 @@ class ACPTransport:
     def send(self, message: dict[str, object]) -> None:
         raise NotImplementedError
 
-    def receive(self, deadline: float) -> dict[str, object]:
+    def receive(self, timeout: float | None = None) -> dict[str, object]:
         raise NotImplementedError
 
     def close(self) -> None:
@@ -150,8 +150,8 @@ def _same_id(left: Any, right: Any) -> bool:
     return type(left) is type(right) and left == right
 
 
-def _remaining(deadline: float) -> float:
-    return max(0.0, float(deadline) - time.monotonic())
+def _remaining(until: float) -> float:
+    return max(0.0, float(until) - time.monotonic())
 
 
 def _kill_group(group: int | None, signum: int) -> None:
@@ -261,7 +261,7 @@ class SubprocessTransport(ACPTransport):
             except (OSError, ValueError) as exc:
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP stream read failed") from exc
 
-    def _readline(self, deadline: float) -> bytes:
+    def _readline(self, timeout: float | None = None) -> bytes:
         stream = self.process.stdout
         if stream is None:
             raise ACPError("ACP_PROTOCOL_ERROR", "ACP stdout is unavailable")
@@ -269,6 +269,7 @@ class SubprocessTransport(ACPTransport):
             fd = stream.fileno()
         except (AttributeError, OSError, ValueError):
             fd = None
+        until = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         while True:
             if self._overflow.is_set():
                 raise ACPError("OUTPUT_OVERFLOW", "ACP bounded stream overflowed")
@@ -283,12 +284,12 @@ class SubprocessTransport(ACPTransport):
                 return raw
             if len(self._stdout_buffer) > self.max_frame_bytes:
                 raise ACPError("OUTPUT_OVERFLOW", "ACP frame exceeds its byte bound")
-            left = _remaining(deadline)
-            if left <= 0:
-                raise ACPError("GROK_TIMEOUT", "ACP frame deadline expired")
+            left = None if until is None else _remaining(until)
+            if left is not None and left <= 0:
+                raise ACPError("GROK_TIMEOUT", "ACP cleanup wait expired")
             if fd is not None:
                 try:
-                    ready, _, _ = select.select([fd], [], [], min(left, 0.05))
+                    ready, _, _ = select.select([fd], [], [], 0.05 if left is None else min(left, 0.05))
                 except (OSError, ValueError) as exc:
                     raise ACPError("ACP_PROTOCOL_ERROR", "ACP stdout became unreadable") from exc
                 if not ready:
@@ -310,8 +311,8 @@ class SubprocessTransport(ACPTransport):
                 if len(self._stdout_buffer) > self.max_frame_bytes:
                     raise ACPError("OUTPUT_OVERFLOW", "ACP frame exceeds its byte bound")
 
-    def receive(self, deadline: float) -> dict[str, object]:
-        raw = self._readline(deadline)
+    def receive(self, timeout: float | None = None) -> dict[str, object]:
+        raw = self._readline(timeout)
         try:
             value = json.loads(raw[:-1].decode("utf-8"), parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, ValueError) as exc:
@@ -378,8 +379,6 @@ class ACPClient:
         transport: ACPTransport,
         process: subprocess.Popen[bytes] | None = None,
         root: str = "/fixture/repo",
-        deadline: float | None = None,
-        host_deadline: float | None = None,
         cancellation: Any | None = None,
         stderr_path: Path | str | None = None,
         sandbox_lifecycle: Any | None = None,
@@ -387,10 +386,6 @@ class ACPClient:
         self.transport = transport
         self.process = process or getattr(transport, "process", None)
         self.root = str(root)
-        self.deadline = float(
-            host_deadline if host_deadline is not None else (deadline if deadline is not None else time.monotonic() + 300.0)
-        )
-        self.prompt_deadline = float(deadline if deadline is not None else self.deadline)
         self._cancel_event = threading.Event()
         self._cancel_lock = threading.Lock()
         self._cancel_sent = False
@@ -401,7 +396,7 @@ class ACPClient:
         self._reverse_ids: set[Any] = set()
         self._extension_response_ids: set[str] = set()
         self._policy_error = False
-        self._policy_deadline: float | None = None
+        self._policy_until: float | None = None
         self._events: list[EventSummary] = []
         self._message_parts: list[str] = []
         self._running = False
@@ -515,8 +510,8 @@ class ACPClient:
 
     def _receive_until_response(self, expected_id: Any) -> dict[str, object]:
         while True:
-            deadline = self._policy_deadline if self._policy_deadline is not None else self.prompt_deadline
-            frame = self._validate_frame(self.transport.receive(deadline))
+            timeout = None if self._policy_until is None else _remaining(self._policy_until)
+            frame = self._validate_frame(self.transport.receive(timeout))
             if "method" in frame:
                 self._handle_message(frame)
                 continue
@@ -548,10 +543,7 @@ class ACPClient:
                     "result": {"outcome": {"outcome": "cancelled"}},
                 })
                 self._policy_error = True
-                self._policy_deadline = min(
-                    self.prompt_deadline,
-                    time.monotonic() + PROTOCOL_GRACE_SECONDS,
-                )
+                self._policy_until = time.monotonic() + PROTOCOL_GRACE_SECONDS
                 return
             self._send({
                 "jsonrpc": "2.0",
@@ -1025,7 +1017,9 @@ class ACPClient:
                 self._running = False
 
     def _cleanup(self, success: bool) -> None:
+        cleanup_until = time.monotonic() + PROTOCOL_GRACE_SECONDS + TERM_GRACE_SECONDS
         has_session = not success and self._session_id is not None
+        cancelled = self._cancel_event.is_set()
         if has_session:
             self._request_cancel()
         process = self.process
@@ -1035,24 +1029,17 @@ class ACPClient:
             finally:
                 join = getattr(self.transport, "join", None)
                 if callable(join):
-                    join(_remaining(self.deadline))
+                    join(_remaining(cleanup_until))
                 if getattr(self.transport, "overflowed", False):
                     raise ACPError("OUTPUT_OVERFLOW", "ACP bounded stream overflowed")
             return
         # A failed exchange gets one bounded protocol-grace window while the
         # peer can consume session/cancel and finish its own response. Keep
         # stdin open for that window so the peer observes cancellation.
-        if has_session:
-            # Keep a slice of the host deadline for TERM/KILL after protocol
-            # grace.  The normal 300-second host window still receives the
-            # full five-second protocol grace; tighter host budgets skip the
-            # grace rather than overrunning the caller's deadline.
-            remaining = _remaining(self.deadline)
-            grace_seconds = min(
-                PROTOCOL_GRACE_SECONDS,
-                max(0.0, remaining - TERM_GRACE_SECONDS),
-            )
-            grace_until = min(self.deadline, time.monotonic() + grace_seconds)
+        if has_session and not cancelled:
+            # Keep a bounded protocol-grace window before TERM/KILL so the
+            # peer can consume session/cancel and finish its own response.
+            grace_until = min(cleanup_until, time.monotonic() + PROTOCOL_GRACE_SECONDS)
             while process.poll() is None and time.monotonic() < grace_until:
                 time.sleep(min(0.01, _remaining(grace_until)))
         try:
@@ -1064,25 +1051,25 @@ class ACPClient:
             # A normal peer should exit after stdin closes. Give it a short
             # bounded opportunity before terminating any still-open child
             # descendant in the process group.
-            success_until = min(self.deadline, time.monotonic() + 0.25)
+            success_until = min(cleanup_until, time.monotonic() + 0.25)
             while process.poll() is None and time.monotonic() < success_until:
                 time.sleep(min(0.01, _remaining(success_until)))
         if process.poll() is None or _group_alive(self._process_group):
             _kill_group(self._process_group, signal.SIGTERM)
-            term_until = min(self.deadline, time.monotonic() + TERM_GRACE_SECONDS)
+            term_until = min(cleanup_until, time.monotonic() + TERM_GRACE_SECONDS)
             while time.monotonic() < term_until and (process.poll() is None or _group_alive(self._process_group)):
                 time.sleep(min(0.01, _remaining(term_until)))
         if process.poll() is None or _group_alive(self._process_group):
             _kill_group(self._process_group, signal.SIGKILL)
         try:
-            left = _remaining(self.deadline)
+            left = _remaining(cleanup_until)
             if left > 0:
                 process.wait(timeout=left)
         except (OSError, subprocess.TimeoutExpired):
             pass
         join = getattr(self.transport, "join", None)
         if callable(join):
-            join(_remaining(self.deadline))
+            join(_remaining(cleanup_until))
         try:
             self.transport.close()
         except Exception:

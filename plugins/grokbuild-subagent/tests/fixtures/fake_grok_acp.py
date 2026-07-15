@@ -105,12 +105,14 @@ def main() -> int:
         return 0
     if MODE in {"disconnect", "eof"}:
         return 0
-    if MODE == "timeout":
+    if MODE == "hang":
         cancellation = read()
         if cancellation is not None:
             record(cancellation)
         time.sleep(60)
         return 0
+    if MODE == "delayed_success":
+        time.sleep(0.05)
     if MODE in {"permission", "permission_null"}:
         permission_id: int | str | None = None if MODE == "permission_null" else "permission-1"
         send({

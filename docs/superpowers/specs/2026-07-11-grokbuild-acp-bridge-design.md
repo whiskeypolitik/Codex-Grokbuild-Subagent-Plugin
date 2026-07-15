@@ -81,7 +81,7 @@ one stderr reader thread, cancellation, and close paths.
 ~~~python
 class ACPTransport:
     def send(self, message: dict[str, object]) -> None: ...
-    def receive(self, deadline: float) -> dict[str, object]: ...
+    def receive(self, timeout: float | None = None) -> dict[str, object]: ...
 
 class ACPClient:
     def run(self, prompt: str) -> ACPTurn: ...
@@ -169,31 +169,34 @@ Transport requirements:
   are typed `ACP_PROTOCOL_ERROR` failures. Oversized frames and shared
   ACP/stderr lifecycle overflow map to `OUTPUT_OVERFLOW`.
 - The client emits at most one terminal result and at most one
-  session/cancel notification. Cancellation, disconnect, timeout, EOF, and
+  session/cancel notification. Cancellation, disconnect, EOF, and
   dispatcher errors wake all waiters and enter the one cleanup path.
 - That cleanup path is universal. On a successful prompt response it never
   sends session/cancel: it closes child stdin, gives the child a brief wait
-  clipped to the remaining ACP child-lifecycle budget, sends TERM to the
+  within the bounded cleanup window, sends TERM to the
   process group if the child or a descendant stays open, sends KILL if still
-  needed, attempts a wait/reap when budget remains, joins the one stderr reader
-  thread with the remaining budget, then closes the streams. On every
+  needed, attempts a wait/reap when the cleanup window remains, joins the one
+  stderr reader thread within that window, then closes the streams. On every
   non-success outcome, it sends session/cancel once when a session exists,
   waits for clipped protocol grace, then follows the same close-stdin, signal,
-  bounded wait/reap, stderr-join, and stream-close path. stdout is read synchronously by the
-  caller; descendants are handled through process-group signaling, not watcher
-  threads. Receive, grace, signal, wait, and join steps do not open a second
-  lifecycle budget.
-- stderr is drained concurrently. With ordinary remaining budget, cleanup
+  bounded wait/reap, stderr-join, and stream-close path. The cleanup window
+  starts when cancellation or completion begins, never when work starts.
+  stdout is read synchronously by the caller; descendants are handled through
+  process-group signaling, not watcher threads.
+- stderr is drained concurrently. Within the cleanup window, cleanup
   tests observe the process group and descendant gone, pipes closed, and the
   stderr reader joined. At the exact expired-budget edge, cleanup still closes
   streams and signals the process group, but wait/reap and join receive no
   extra time; it does not guarantee completed reap, thread exit, or pipe removal
   before return.
 
-The ACP child deadline is start+240 seconds and its child-lifecycle cleanup
-budget ends at start+300 seconds. This is not a whole-call wall-time guarantee:
-post-ACP Git/status capture, result projection, and artifact writes may finish
-later.
+Grok work has no fixed plugin work deadline, and the MCP server waits for
+completion unless the caller explicitly cancels or disconnects. Cleanup remains
+bounded, but its clock starts only when cancellation or completion begins. The
+manifest keeps `startup_timeout_sec` at 30 seconds. Codex currently exposes
+only a finite numeric `tool_timeout_sec` override; omitting it restores the
+host's finite default. `.mcp.json` uses `3155760000` seconds (100 years) only
+as a host-compatibility override; it is not a plugin work deadline.
 
 ## Public result and private artifacts
 
@@ -282,7 +285,7 @@ Implementation has exactly three gates, detailed in the paired plan:
    production stays selected and the full suite remains green. Gate 1/2 tests
    and smoke must include a successful fake peer that deliberately keeps its
    stdin/stdout open after the prompt response and spawns a descendant that
-   stays open; the ordinary-budget assertions require the process group,
+   stays open; the cleanup-window assertions require the process group,
    descendant, and pipes gone after the call, the one stderr reader thread
    joined, stdout read synchronously, and no watcher threads created.
 2. Make one atomic production cutover, selecting ACP only and deleting the

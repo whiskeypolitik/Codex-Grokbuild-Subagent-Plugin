@@ -17,6 +17,7 @@ EXPECTED_COMMAND = "./scripts/launch_server.sh"
 EXPECTED_ARGS = []
 EXPECTED_CWD = "."
 EXPECTED_TOOLS = ["grok_review", "grok_task"]
+HOST_COMPAT_TOOL_TIMEOUT_SEC = 3_155_760_000
 
 _TOP_LEVEL_KEYS = {
     "name", "enabled", "disabled_reason", "transport", "enabled_tools",
@@ -55,7 +56,7 @@ def validate_metadata(value: Any) -> None:
     _expect(value["enabled_tools"] == EXPECTED_TOOLS, "enabled tool list is not exact")
     _expect(value["disabled_tools"] is None, "disabled_tools must be null")
     _expect(value["startup_timeout_sec"] == 30.0, "startup timeout is not 30 seconds")
-    _expect(value["tool_timeout_sec"] == 300.0, "tool timeout is not 300 seconds")
+    _expect(value["tool_timeout_sec"] == HOST_COMPAT_TOOL_TIMEOUT_SEC, "host compatibility tool timeout is not 100 years")
 
 
 def validate_mcp_metadata(value: Any) -> None:
@@ -75,7 +76,7 @@ def validate_mcp_metadata(value: Any) -> None:
         "MCP tool approval map is not exact",
     )
     _expect(server["startup_timeout_sec"] == 30, "MCP startup timeout is not 30 seconds")
-    _expect(server["tool_timeout_sec"] == 300, "MCP tool timeout is not 300 seconds")
+    _expect(server["tool_timeout_sec"] == HOST_COMPAT_TOOL_TIMEOUT_SEC, "host compatibility tool timeout is not 100 years")
 
 
 def _token_text(path: Path) -> str:

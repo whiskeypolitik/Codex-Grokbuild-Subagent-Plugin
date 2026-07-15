@@ -39,7 +39,7 @@ class PluginMetadataTests(unittest.TestCase):
         self.assertEqual(server["tools"]["grok_review"]["approval_mode"], "approve")
         self.assertEqual(server["tools"]["grok_task"]["approval_mode"], "prompt")
         self.assertEqual(server["startup_timeout_sec"], 30)
-        self.assertEqual(server["tool_timeout_sec"], 300)
+        self.assertEqual(server["tool_timeout_sec"], 3_155_760_000)
 
     def test_only_gate2_owned_paths_are_dirty_after_metadata_test(self) -> None:
         self.assertTrue((PLUGIN_ROOT / "bridge" / "acp.py").is_file())

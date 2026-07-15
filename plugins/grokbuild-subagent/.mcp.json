@@ -11,7 +11,7 @@
         "grok_task": {"approval_mode": "prompt"}
       },
       "startup_timeout_sec": 30,
-      "tool_timeout_sec": 300
+      "tool_timeout_sec": 3155760000
     }
   }
 }
