@@ -71,7 +71,6 @@ class ACPClientTests(unittest.TestCase):
             transport=transport,
             process=process,
             root="/fixture/repo",
-            deadline=time.monotonic() + 5,
             stderr_path=self.tmp / "stderr.bin",
         )
 
@@ -104,6 +103,12 @@ class ACPClientTests(unittest.TestCase):
         self.assertFalse(hasattr(self.acp, "MAX_STDERR_BYTES"))
         self.assertFalse(hasattr(self.acp, "MAX_FINAL_MESSAGE_CHARS"))
         self.assertFalse(hasattr(self.acp, "MAX_EVENT_SUMMARIES"))
+
+    def test_client_has_no_work_deadline_state(self) -> None:
+        client = self.acp.ACPClient(transport=self.acp.ACPTransport())
+        self.assertFalse(hasattr(client, "deadline"))
+        self.assertFalse(hasattr(client, "prompt_deadline"))
+        self.assertFalse(hasattr(client, "host_deadline"))
 
     def test_wire_json_encodes_utf8_directly(self) -> None:
         process = subprocess.Popen(
@@ -195,12 +200,10 @@ class ACPClientTests(unittest.TestCase):
             def send(self, message: dict[str, object]) -> None:
                 return None
 
-            def receive(self, deadline: float) -> dict[str, object]:
+            def receive(self, timeout: float | None = None) -> dict[str, object]:
                 if self.responses:
                     return self.responses.pop(0)
-                while time.monotonic() < deadline:
-                    time.sleep(0.001)
-                raise acp.ACPError("GROK_TIMEOUT", "sequence exhausted")
+                raise acp.ACPError("ACP_PROTOCOL_ERROR", "sequence exhausted")
 
         prefix = [
             {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
@@ -218,19 +221,14 @@ class ACPClientTests(unittest.TestCase):
             with self.subTest(frame=frame):
                 transport = SequenceTransport(prefix + [frame, completion])
                 with self.assertRaises(acp.ACPError) as raised:
-                    acp.ACPClient(transport=transport, deadline=time.monotonic() + 1).run("probe")
+                    acp.ACPClient(transport=transport).run("probe")
                 self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
 
         extension = {"jsonrpc": "2.0", "id": "opaque", "result": {"private": True}}
         transport = SequenceTransport(prefix + [extension, extension, completion])
         with self.assertRaises(acp.ACPError) as raised:
-            acp.ACPClient(transport=transport, deadline=time.monotonic() + 1).run("probe")
+            acp.ACPClient(transport=transport).run("probe")
         self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
-
-        transport = SequenceTransport(prefix + [extension])
-        with self.assertRaises(acp.ACPError) as raised:
-            acp.ACPClient(transport=transport, deadline=time.monotonic() + 0.05).run("probe")
-        self.assertEqual(raised.exception.code, "GROK_TIMEOUT")
 
     def test_permission_request_is_cancelled_once_and_returns_policy_error(self) -> None:
         process, transport = self.spawn("permission")
@@ -337,7 +335,7 @@ class ACPClientTests(unittest.TestCase):
         for phase, responses in cases.items():
             with self.subTest(phase=phase):
                 transport = SequenceTransport(responses)
-                client = self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 1)
+                client = self.acp.ACPClient(transport=transport)
                 with self.assertRaises(self.acp.ACPError) as raised:
                     client.run("inspect target")
                 self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
@@ -413,7 +411,7 @@ class ACPClientTests(unittest.TestCase):
             def receive(self, deadline: float) -> dict[str, object]:
                 return self.responses.pop(0)
 
-        accepted = self.acp.ACPClient(transport=MatrixTransport(1_100), deadline=time.monotonic() + 5)
+        accepted = self.acp.ACPClient(transport=MatrixTransport(1_100))
         try:
             result = accepted.run("probe")
         except self.acp.ACPError as exc:
@@ -546,7 +544,7 @@ class ACPClientTests(unittest.TestCase):
         ]
         for update in updates:
             transport = MatrixTransport(update)
-            result = self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+            result = self.acp.ACPClient(transport=transport).run("probe")
             self.assertEqual(result.stop_reason, "end_turn")
             if update.get("sessionUpdate") == "tool_call" and update.get("status") is None:
                 self.assertEqual([(event.kind, event.status) for event in result.event_summaries], [("tool_call", "unknown")])
@@ -598,7 +596,7 @@ class ACPClientTests(unittest.TestCase):
             with self.subTest(update=update):
                 transport = MatrixTransport(update)
                 with self.assertRaises(self.acp.ACPError) as raised:
-                    self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+                    self.acp.ACPClient(transport=transport).run("probe")
                 self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
 
     def test_session_update_params_meta_and_enum_containers_are_typed_protocol_errors(self) -> None:
@@ -625,7 +623,7 @@ class ACPClientTests(unittest.TestCase):
             with self.subTest(params_meta=invalid_meta):
                 transport = MatrixTransport({"sessionId": "session-1", "update": valid_update, "_meta": invalid_meta})
                 with self.assertRaises(self.acp.ACPError) as raised:
-                    self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+                    self.acp.ACPClient(transport=transport).run("probe")
                 self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
 
         malformed_updates = [
@@ -668,7 +666,7 @@ class ACPClientTests(unittest.TestCase):
             with self.subTest(update=update):
                 transport = MatrixTransport({"sessionId": "session-1", "update": update})
                 with self.assertRaises(self.acp.ACPError) as raised:
-                    self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 2).run("probe")
+                    self.acp.ACPClient(transport=transport).run("probe")
                 self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
 
     def test_non_json_constants_are_protocol_errors_at_transport_parse(self) -> None:
@@ -685,20 +683,18 @@ class ACPClientTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
         self.assert_process_stopped(process)
 
-    def test_disconnect_eof_and_timeout_have_typed_cleanup(self) -> None:
-        for mode, expected in (("disconnect", "ACP_PROTOCOL_ERROR"), ("eof", "ACP_PROTOCOL_ERROR"), ("timeout", "GROK_TIMEOUT")):
+    def test_disconnect_and_eof_have_typed_cleanup(self) -> None:
+        for mode in ("disconnect", "eof"):
             process, transport = self.spawn(mode)
             client = self.acp.ACPClient(
                 transport=transport,
                 process=process,
                 root="/fixture/repo",
-                deadline=time.monotonic() + (0.25 if mode == "timeout" else 5),
-                host_deadline=time.monotonic() + (2 if mode == "timeout" else 5),
                 stderr_path=self.tmp / f"{mode}.stderr",
             )
             with self.assertRaises(self.acp.ACPError) as raised:
                 client.run("inspect target")
-            self.assertEqual(raised.exception.code, expected)
+            self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
             self.assert_process_stopped(process)
 
     def test_transcript_overflow_is_typed_and_reaped(self) -> None:
@@ -862,7 +858,6 @@ class ACPClientTests(unittest.TestCase):
         client = self.acp.ACPClient(
             transport=transport,
             process=ExitedProcess(),
-            deadline=time.monotonic() + 1,
         )
         with self.assertRaises(self.acp.ACPError) as raised:
             client._cleanup(True)
@@ -879,14 +874,12 @@ class ACPClientTests(unittest.TestCase):
         self.assertEqual(callbacks, ["cancelled"])
 
     def test_cancellation_token_requests_one_protocol_cancel_and_reaps(self) -> None:
-        process, transport = self.spawn("timeout")
+        process, transport = self.spawn("hang")
         token = self.acp.CancellationToken()
         client = self.acp.ACPClient(
             transport=transport,
             process=process,
             root="/fixture/repo",
-            deadline=time.monotonic() + 5,
-            host_deadline=time.monotonic() + 10,
             cancellation=token,
             stderr_path=self.tmp / "cancel.stderr",
         )
@@ -919,8 +912,6 @@ class ACPClientTests(unittest.TestCase):
                 transport=transport,
                 process=process,
                 root="/fixture/repo",
-                deadline=time.monotonic() + 5,
-                host_deadline=time.monotonic() + 5,
                 cancellation=token,
                 stderr_path=self.tmp / "pre-cancel.stderr",
             ).run("inspect target")
@@ -963,7 +954,6 @@ class ACPClientTests(unittest.TestCase):
         result = self.acp.ACPClient(
             transport=transport,
             cancellation=token,
-            deadline=time.monotonic() + 5,
         ).run("inspect target")
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertFalse(any(frame.get("method") == "session/cancel" for frame in transport.sent))
@@ -1002,7 +992,6 @@ class ACPClientTests(unittest.TestCase):
         lifecycle = Lifecycle()
         client = self.acp.ACPClient(
             transport=transport,
-            deadline=time.monotonic() + 5,
             sandbox_lifecycle=lifecycle,
         )
         lifecycle.client = client
@@ -1052,7 +1041,6 @@ class ACPClientTests(unittest.TestCase):
         lifecycle.acp = self.acp
         result = self.acp.ACPClient(
             transport=DelayedTransport(),
-            deadline=time.monotonic() + 2,
             sandbox_lifecycle=lifecycle,
         ).run("inspect target")
         self.assertEqual(result.stop_reason, "end_turn")
@@ -1115,7 +1103,6 @@ class ACPClientTests(unittest.TestCase):
                 with self.assertRaises(self.acp.ACPError) as raised:
                     self.acp.ACPClient(
                         transport=transport,
-                        deadline=time.monotonic() + 1,
                         sandbox_lifecycle=lifecycle,
                     ).run("inspect target")
                 self.assertEqual(raised.exception.code, "ACP_SANDBOX_ERROR")
@@ -1138,7 +1125,7 @@ class ACPClientTests(unittest.TestCase):
                 return self.responses.pop(0)
 
         transport = RaceTransport()
-        client = self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 5)
+        client = self.acp.ACPClient(transport=transport)
         original = client._raise_if_cancelled
         checks = 0
 
@@ -1191,7 +1178,7 @@ class ACPClientTests(unittest.TestCase):
 
         transport = PermissionOverflowTransport()
         with self.assertRaises(self.acp.ACPError) as raised:
-            self.acp.ACPClient(transport=transport, deadline=time.monotonic() + 5).run("inspect target")
+            self.acp.ACPClient(transport=transport).run("inspect target")
         self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
 
 

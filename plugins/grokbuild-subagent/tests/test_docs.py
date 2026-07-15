@@ -26,7 +26,7 @@ class DocumentationTests(unittest.TestCase):
 
     def test_readme_documents_acp_only_safety_and_acceptance(self) -> None:
         text = README.read_text(encoding="utf-8").lower()
-        for marker in ("acp v1", "grok_review", "grok_task", "--always-approve", "grok_sandbox", "grokbuild_subagent_child", "240 seconds", "300 seconds", "three", "transcript.ndjson", "0700", "0600", "clean linked", "gate 1", "gate 2", "gate 3", "blocked"):
+        for marker in ("acp v1", "grok_review", "grok_task", "--always-approve", "grok_sandbox", "grokbuild_subagent_child", "no fixed plugin work deadline", "host-compatibility", "3155760000", "three", "transcript.ndjson", "0700", "0600", "clean linked", "gate 1", "gate 2", "gate 3", "blocked"):
             self.assertIn(marker, text, marker)
         self.assertNotIn("status: done", text)
         self.assertNotIn("files_changed:", text)
@@ -37,7 +37,7 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(server["tools"]["grok_review"]["approval_mode"], "approve")
         self.assertEqual(server["tools"]["grok_task"]["approval_mode"], "prompt")
         self.assertEqual(server["startup_timeout_sec"], 30)
-        self.assertEqual(server["tool_timeout_sec"], 300)
+        self.assertEqual(server["tool_timeout_sec"], 3_155_760_000)
 
     def test_policy_checker_passes_observable_fixture(self) -> None:
         completed = subprocess.run([sys.executable, os.fspath(POLICY), os.fspath(FIXTURE)], capture_output=True, text=True, check=False)

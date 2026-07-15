@@ -7,13 +7,12 @@ import json
 import os
 import sys
 import threading
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, TextIO
 
 from .contracts import ACPCompletion, BridgeFailure, ChangedFile, EventSummary, result_payload
-from .runner import CancellationToken, MCP_TOOL_TIMEOUT_SEC, execute
+from .runner import CancellationToken, execute
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -51,7 +50,6 @@ class _ActiveCall:
     request_id: Any
     token: CancellationToken
     thread: threading.Thread
-    deadline: float
 
 
 class _State:
@@ -154,7 +152,7 @@ def _start_call(state: _State, request_id: Any, mode: str, arguments: Mapping[st
             _jsonrpc_error(state, request_id, ACTIVE_CALL_ERROR, "one active call is already running")
             return
         token = CancellationToken()
-        active = _ActiveCall(request_id, token, None, time.monotonic() + float(MCP_TOOL_TIMEOUT_SEC))  # type: ignore[arg-type]
+        active = _ActiveCall(request_id, token, None)  # type: ignore[arg-type]
         active.thread = threading.Thread(
             target=_run_call,
             args=(state, active, mode, arguments),
@@ -180,9 +178,8 @@ def _wait_active(state: _State, *, cancel: bool) -> None:
         return
     if cancel:
         active.token.cancel()
-    deadline = active.deadline
-    while active.thread.is_alive() and time.monotonic() < deadline:
-        active.thread.join(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+    while active.thread.is_alive():
+        active.thread.join(timeout=0.05)
 
 
 def _readline(reader: Any) -> tuple[bool, str]:

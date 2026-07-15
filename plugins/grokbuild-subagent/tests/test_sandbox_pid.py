@@ -134,7 +134,6 @@ class SandboxPidTests(unittest.TestCase):
                 process=process,
                 root=root,
                 sandbox_lifecycle=lifecycle,
-                deadline=time.monotonic() + 5,
             ).run("inspect target")
         finally:
             if process.poll() is None:

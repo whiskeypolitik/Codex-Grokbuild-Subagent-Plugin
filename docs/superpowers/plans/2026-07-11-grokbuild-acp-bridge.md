@@ -36,13 +36,14 @@ and [`schema/v1/meta.json`](https://github.com/agentclientprotocol/agent-client-
   worktree. No host, executable, image, profile-guide, or release fingerprint
   table is maintained.
 - The Git helper bounds are `MAX_GIT_INVENTORY_BYTES = 4_194_304` for `git ls-files -z --cached` and `MAX_GIT_STATUS_BYTES = 4_194_304` for `git status --porcelain=v1 -z --untracked-files=all`. Read every helper stdout/stderr stream incrementally with cap+1 detection; never buffer unbounded output. On overflow, terminate and reap the Git child, discard partial bytes, and emit only `OUTPUT_OVERFLOW` with no partial public result. Exactly-bound output succeeds; one byte over fails.
-- ACP child work stops at start+240 seconds, and its child-lifecycle cleanup
-  budget ends at start+300 seconds. Protocol and TERM grace, process waits, and
-  the stderr join are clipped to the remaining lifecycle budget. At the exact
-  expired-budget edge, cleanup closes streams and signals the process group but
-  does not guarantee completed reap, thread exit, or pipe removal. This budget
-  is not a whole-call deadline: post-ACP Git/status capture, result projection,
-  and artifact writes may finish later.
+- ACP child work has no fixed plugin work deadline. The MCP server waits for
+  completion unless the caller explicitly cancels or disconnects. Cleanup may
+  remain bounded, but its clock starts only when cancellation or completion
+  begins, never when work starts. The manifest keeps `startup_timeout_sec` at
+  30 seconds. Codex currently exposes only a finite numeric `tool_timeout_sec`
+  override; omitting it restores the host's finite default. `.mcp.json` uses
+  `3155760000` seconds (100 years) only as a host-compatibility override; it is
+  not a plugin work deadline.
 - Artifacts are private mode-0700 directories and mode-0600 files. Public
   results contain validated `agent_message_chunk` text forwarded without
   comprehensive redaction, fixed-label protocol-derived event summaries,
@@ -152,7 +153,7 @@ production suite must not be changed or made to depend on these modules.
 ~~~python
 class ACPTransport:
     def send(self, message: dict[str, object]) -> None: ...
-    def receive(self, deadline: float) -> dict[str, object]: ...
+    def receive(self, timeout: float | None = None) -> dict[str, object]: ...
 
 class ACPClient:
     def run(self, prompt: str) -> ACPTurn: ...
@@ -196,8 +197,8 @@ Unknown extension fields/notifications are ignored only after bounded private
 recording; malformed known frames and invalid update discriminators are typed
 `ACP_PROTOCOL_ERROR` failures.
 
-The ordinary-budget cleanup test matrix covers successful response,
-cancellation, disconnect, timeout, EOF, and dispatcher failure. The successful
+The cleanup-window test matrix covers successful response,
+cancellation, disconnect, EOF, and dispatcher failure. The successful
 fake peer deliberately keeps stdin/stdout open after its prompt response and
 spawns a descendant; assert no process-group member, descendant, or pipe survives and
 the one stderr reader thread is joined; stdout is read synchronously and no
@@ -219,7 +220,7 @@ termination/reap, discarded partial bytes, and no partial public result.
 
 3. Make the fake peer exercise initialize, session/new, session/prompt,
    session/update, session/cancel, permission, malformed/oversized input,
-   stderr backpressure, timeout, disconnect, a non-default session ID, and a
+   stderr backpressure, disconnect, a non-default session ID, and a
    successful prompt whose peer and descendant stay open until cleanup. It
    emits no old report format.
 
@@ -231,7 +232,7 @@ python3 -m unittest -v tests.test_acp tests.test_sandbox_pid
 git diff --check
 ~~~
 
-Expected result: the ordinary-budget focused tests exit 0 with OK, no hanging
+Expected result: the cleanup-window focused tests exit 0 with OK, no hanging
 child/thread remains, and diff-check is clean. Commit only the five Gate 1
 paths. The production server, contracts, runner, smoke, policy, README,
 metadata, and old fake peer remain untouched and still use the pre-cutover
@@ -281,29 +282,26 @@ runner.py must:
    `INVALID_ROOT` for non-Git, subdirectory, empty, or no-file roots. Review
    need not be clean. Task requires a real clean linked worktree immediately
    before spawn.
-2. Create the private run directory and prompt artifact, derive the absolute
-   child deadline and ACP child-lifecycle cleanup budget from one monotonic
-   start, and launch the exact ACP command/environment from the shared
-   contract.
+2. Create the private run directory and prompt artifact, then launch the exact
+   ACP command/environment from the shared contract. Do not derive a work
+   deadline from launch time.
 3. Run ACP initialize/session/new/prompt/update, perform exactly three review
    sandbox checks (after the initialize response and before `session/new`,
    after the `session/new` response, and immediately before
    `session/prompt`), and map stop reasons to one public completion. Each
    check verifies the same live PID, root/probe-file reads allowed, and root
    create/write and probe-file write denied. Use one lock/event ownership path
-   for cancel, disconnect, timeout, close, and reverse requests.
+   for cancel, disconnect, close, and reverse requests.
 4. Read stdout synchronously in bounded chunks and drain stderr in one bounded
    reader thread. Use one universal cleanup path: on success, do not send
    session/cancel; close stdin, TERM/KILL the process group if the child or a
    descendant stays open, and attempt wait/reap and the stderr-reader join
-   within the remaining ACP child-lifecycle budget. On non-success, send
-   session/cancel once when a session exists, wait clipped protocol grace, then
-   follow that same close, signal, bounded wait/reap, and bounded join path.
+   within the bounded cleanup window. On non-success, send session/cancel once
+   when a session exists, wait clipped protocol grace, then follow that same
+   close, signal, bounded wait/reap, and bounded join path. The cleanup clock
+   starts when cancellation or completion begins, never when work starts.
    Descendants are handled through process-group signaling; no watcher threads
-   are created. No extra wait/join budget opens at start+300: at the exact
-   expired-budget edge, streams close and the process group is signaled, but
-   completed reap, thread exit, and pipe removal are not guaranteed before
-   return. Step 5 post-ACP work may finish later than start+300.
+   are created. Step 5 post-ACP work may finish later.
 5. For task, derive changed files from one post-run
    git status --porcelain=v1 -z --untracked-files=all. For review, compare
    the exact bounded porcelain-v1-z status bytes captured before spawn and
@@ -327,16 +325,17 @@ may repeat sensitive content.
   reverse-permission cancellation, the exactly-three sandbox probe
   checkpoints, and safe artifact paths. Its
   successful peer deliberately keeps stdin/stdout open and spawns a
-  descendant after the prompt response; ordinary-budget smoke asserts the
+  descendant after the prompt response; cleanup-window smoke asserts the
   process group, descendant, and pipes are gone, the stderr reader thread is
   joined, stdout is read synchronously, and no watcher threads are created. It
-  also covers cancellation/disconnect/timeout cleanup.
+  also covers cancellation/disconnect cleanup.
 - check_plugin_policy.py parses source and exact tokenized argv. It rejects
   tool filters, capability-disabling flags, turn caps, and the removed
   command/report path while accepting --always-approve. It must not depend on
   agent-controlled prose.
 - README.md documents ACP-only operation, approval metadata, sandbox checks,
-  deadlines, private artifacts, installation, and the three acceptance gates.
+  no fixed work deadline, bounded cancellation cleanup, private artifacts,
+  installation, and the three acceptance gates.
 - The contract, runner, server, and documentation tests assert the review
   root schema (canonical Git top level, deterministic tracked probe,
   non-Git/empty/no-file rejection), exact before/after status-byte comparison,
@@ -345,8 +344,8 @@ may repeat sensitive content.
   require `OUTPUT_OVERFLOW`, a reaped Git child, discarded partial bytes, and
   no partial public result.
 - Keep .mcp.json's exact command, cwd, tools, approval modes, startup timeout
-  30, and tool timeout 300. Update only the plugin version/cachebuster needed
-  for reinstall.
+  30, and the 100-year host-compatibility tool timeout override. Update only
+  the plugin version/cachebuster needed for reinstall.
 - Delete the old argv builder, prompt/report parser, report constants, and
   fake_grok.py in this same commit. No second selector or alternate
   result path may remain.
@@ -367,7 +366,7 @@ git diff --check
 
 Expected result: every focused test exits 0 with OK, policy prints PASS, smoke
 completes with safe artifacts, and diff-check has no output. The focused tests
-must have no orphan process or thread in the ordinary-budget cases. Then search
+must have no orphan process or thread in the cleanup-window cases. Then search
 source for removed command/report symbols, placeholders, or a second transport
 and search for the retained ACP command, environment markers, session/prompt,
 and session/cancel. The removed-symbol search must be empty. Commit the complete

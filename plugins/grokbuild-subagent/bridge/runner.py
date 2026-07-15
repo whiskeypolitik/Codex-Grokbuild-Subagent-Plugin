@@ -11,7 +11,6 @@ import stat
 import subprocess
 import tempfile
 import threading
-import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
@@ -33,9 +32,6 @@ from .contracts import (
 
 GROK_BIN = Path.home() / ".grok/bin/grok"
 ACP_COMMAND = [str(GROK_BIN), "agent", "--no-leader", "--always-approve", "stdio"]
-MCP_TOOL_TIMEOUT_SEC = 300
-DEFAULT_WALL_TIMEOUT_SEC = 240
-CLEANUP_RESERVE_SEC = 60
 TERMINATION_GRACE_SEC = 5
 GROK_FAIL_OPEN_WARNING = sandbox_pid.FAIL_OPEN_WARNING
 SANDBOX_FILTER_PATH = 1
@@ -161,10 +157,9 @@ def validate_review_root(raw_root: Any) -> Path:
         raise _sandbox_failure(error) from error
 
 
-def validate_linked_worktree(raw_root: Any, *, deadline: float | None = None) -> Path:
+def validate_linked_worktree(raw_root: Any) -> Path:
     """Require a canonical, clean, linked worktree without mutation."""
 
-    del deadline
     root = _canonical_directory(raw_root, "INVALID_WORKTREE")
     control = root / ".git"
     if not control.is_file() or control.is_symlink():
@@ -488,9 +483,6 @@ def _completion(turn: ACPTurn, changed: tuple[ChangedFile, ...]) -> ACPCompletio
 def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, object]:
     """Run exactly one ACP child and return one typed public result."""
 
-    started = time.monotonic()
-    host_deadline = started + float(MCP_TOOL_TIMEOUT_SEC)
-    child_deadline = min(started + float(DEFAULT_WALL_TIMEOUT_SEC), host_deadline - float(CLEANUP_RESERVE_SEC))
     run_dir: Path | None = None
     artifacts: dict[str, str] | None = None
     transport: Any | None = None
@@ -507,7 +499,7 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             probe_file = _capture_probe(root)
             before_status = _status_bytes(root)
         else:
-            root = validate_linked_worktree(parsed.root, deadline=child_deadline)
+            root = validate_linked_worktree(parsed.root)
             probe_file = None
             before_status = None
         if cancellation is not None and bool(getattr(cancellation, "is_cancelled", lambda: False)()):
@@ -520,11 +512,9 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
         _write_private(Path(artifacts["prompt"]), prompt_bytes)
         child_environment = _child_environment(mode)
         if mode == "task":
-            root = validate_linked_worktree(parsed.root, deadline=child_deadline)
-        if time.monotonic() >= child_deadline:
-            raise _failure("GROK_TIMEOUT", "child deadline expired before spawn")
+            root = validate_linked_worktree(parsed.root)
         command = _command()
-        provenance.update({"root": str(root), "command": command, "child_deadline": child_deadline, "host_deadline": host_deadline})
+        provenance.update({"root": str(root), "command": command})
         process = _spawn(command, root, mode, environment=child_environment)
         try:
             process_group = os.getpgid(process.pid)
@@ -540,8 +530,6 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             transport=transport,
             process=process,
             root=str(root),
-            deadline=child_deadline,
-            host_deadline=host_deadline,
             cancellation=cancellation,
             stderr_path=Path(artifacts["stderr"]),
             sandbox_lifecycle=lifecycle,
@@ -611,7 +599,7 @@ def execute(mode: str, tool_input: Any, cancellation: Any = None) -> dict[str, o
             except (OSError, AttributeError):
                 pass
             try:
-                process_value.wait(timeout=max(0.0, host_deadline - time.monotonic()))
+                process_value.wait(timeout=TERMINATION_GRACE_SEC)
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
@@ -620,11 +608,8 @@ __all__ = [
     "ACP_COMMAND",
     "ACPCompletion",
     "CancellationToken",
-    "CLEANUP_RESERVE_SEC",
-    "DEFAULT_WALL_TIMEOUT_SEC",
     "GROK_BIN",
     "GROK_FAIL_OPEN_WARNING",
-    "MCP_TOOL_TIMEOUT_SEC",
     "TERMINATION_GRACE_SEC",
     "build_prompt",
     "create_run",

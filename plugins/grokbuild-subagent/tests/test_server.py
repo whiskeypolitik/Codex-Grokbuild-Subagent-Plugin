@@ -98,6 +98,25 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["result"]["structuredContent"]["code"], "GROK_CANCELLED")
 
+    def test_server_waits_for_completion_without_a_call_deadline(self) -> None:
+        token = server.CancellationToken()
+        finished = threading.Event()
+
+        def work() -> None:
+            time.sleep(0.05)
+            finished.set()
+
+        thread = threading.Thread(target=work)
+        state = server._State(io.StringIO(), lambda *_: success_payload())
+        active = server._ActiveCall(1, token, thread)
+        state.active = active
+        started = time.monotonic()
+        thread.start()
+        server._wait_active(state, cancel=False)
+        self.assertTrue(finished.is_set())
+        self.assertGreaterEqual(time.monotonic() - started, 0.04)
+        self.assertNotIn("deadline", server._ActiveCall.__dataclass_fields__)
+
     def test_inherited_child_marker_writes_stderr_only_and_exits_78(self) -> None:
         command = [sys.executable, "-m", "bridge.server"]
         environment = dict(os.environ)

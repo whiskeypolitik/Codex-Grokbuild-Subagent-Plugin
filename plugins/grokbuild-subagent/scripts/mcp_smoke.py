@@ -286,7 +286,7 @@ def main() -> None:
 
         def cancel_call() -> None:
             cancellation_holder["result"] = _run_fake(
-                "timeout",
+                "hang",
                 root,
                 home,
                 frames=cancellation_frames,
@@ -312,12 +312,6 @@ def main() -> None:
         cancellation_evidence = _cleanup_evidence(cancellation_capture, cancellation_descendant)
         assert all(cancellation_evidence.values()), cancellation_evidence
 
-        timeout_command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
-        timeout_environment = {"HOME": os.fspath(home), "FAKE_ACP_MODE": "timeout", "FAKE_ACP_FRAMES": os.fspath(home / "timeout.ndjson"), "FAKE_ACP_DESCENDANT_PID": os.fspath(home / "timeout.pid")}
-        with mock.patch.object(runner, "SANDBOX_EXEC", None), mock.patch.object(runner, "ACP_COMMAND", timeout_command), mock.patch.object(runner, "GROK_BIN", Path(sys.executable)), mock.patch.object(runner, "_new_probe", return_value=probe), mock.patch.object(runner, "MCP_TOOL_TIMEOUT_SEC", 0.5), mock.patch.object(runner, "DEFAULT_WALL_TIMEOUT_SEC", 0.2), mock.patch.object(runner, "CLEANUP_RESERVE_SEC", 0.3), mock.patch.dict(os.environ, timeout_environment, clear=False):
-            timeout = runner.execute("review", {"root": os.fspath(root), "prompt": "Inspect target."})
-        assert timeout["outcome"] == "error" and timeout["code"] == "GROK_TIMEOUT"
-
         result = {
             "handshake": _server_handshake(),
             "acp": {
@@ -327,7 +321,6 @@ def main() -> None:
                 "delayed_policy": delayed["outcome"],
                 "permission": permission["code"],
                 "disconnect": disconnect["code"],
-                "timeout": timeout["code"],
                 "bad_version": bad_version["code"],
                 "bad_id": bad_id["code"],
                 "cancelled": cancelled["code"],
