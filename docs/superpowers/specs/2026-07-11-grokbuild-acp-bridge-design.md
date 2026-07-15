@@ -166,8 +166,8 @@ Transport requirements:
   are discarded from the public projection.
 - Unknown extension notifications are ignored after bounded private
   recording; malformed known frames and invalid session/update discriminators
-  are typed `ACP_PROTOCOL_ERROR` failures. Oversized frames and any bounded
-  transcript, stderr, or semantic-projection result map to `OUTPUT_OVERFLOW`.
+  are typed `ACP_PROTOCOL_ERROR` failures. Oversized frames and shared
+  ACP/stderr lifecycle overflow map to `OUTPUT_OVERFLOW`.
 - The client emits at most one terminal result and at most one
   session/cancel notification. Cancellation, disconnect, timeout, EOF, and
   dispatcher errors wake all waiters and enter the one cleanup path.
@@ -175,11 +175,11 @@ Transport requirements:
   sends session/cancel: it closes child stdin, gives the child a brief wait
   clipped to the remaining ACP child-lifecycle budget, sends TERM to the
   process group if the child or a descendant stays open, sends KILL if still
-  needed, attempts a wait/reap when budget remains, closes the streams, and
-  joins the one stderr reader thread with the remaining budget. On every
+  needed, attempts a wait/reap when budget remains, joins the one stderr reader
+  thread with the remaining budget, then closes the streams. On every
   non-success outcome, it sends session/cancel once when a session exists,
-  waits for clipped protocol grace, then follows the same close, signal,
-  bounded wait/reap, and bounded join path. stdout is read synchronously by the
+  waits for clipped protocol grace, then follows the same close-stdin, signal,
+  bounded wait/reap, stderr-join, and stream-close path. stdout is read synchronously by the
   caller; descendants are handled through process-group signaling, not watcher
   threads. Receive, grace, signal, wait, and join steps do not open a second
   lifecycle budget.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import importlib
 import json
 import os
@@ -79,6 +80,22 @@ class ACPClientTests(unittest.TestCase):
         with self.assertRaises(OSError):
             os.killpg(process.pid, 0)
 
+    def memory_transport(self, stdout: bytes = b"", *, max_transcript_bytes: int = 1_024) -> Any:
+        class MemoryProcess:
+            def __init__(self) -> None:
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(stdout)
+                self.stderr = io.BytesIO()
+
+            def poll(self) -> int:
+                return 0
+
+        return self.acp.SubprocessTransport(
+            MemoryProcess(),
+            max_frame_bytes=1_024,
+            max_transcript_bytes=max_transcript_bytes,
+        )
+
     def test_exact_transport_capacity_constants(self) -> None:
         self.assertEqual(self.acp.MAX_FRAME_BYTES, 67_108_864)
         self.assertEqual(self.acp.MAX_PROMPT_BYTES, 33_554_432)
@@ -105,6 +122,16 @@ class ACPClientTests(unittest.TestCase):
             transport.close()
             transport.join(1)
             process.wait(timeout=1)
+
+    def test_wire_json_rejects_lone_surrogate_as_typed_protocol_error(self) -> None:
+        transport = self.memory_transport()
+        try:
+            with self.assertRaises(self.acp.ACPError) as raised:
+                transport.send({"jsonrpc": "2.0", "id": "\ud800", "result": {}})
+            self.assertEqual(raised.exception.code, "ACP_PROTOCOL_ERROR")
+        finally:
+            transport.close()
+            transport.join(1)
 
     def test_success_uses_exact_acp_v1_frames_and_projects_safe_result(self) -> None:
         process, transport = self.spawn()
@@ -682,6 +709,43 @@ class ACPClientTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
         self.assert_process_stopped(process)
 
+    def test_partial_stdout_chunk_is_charged_before_frame_completion(self) -> None:
+        partial = b'{"jsonrpc":"2.0"'
+        transport = self.memory_transport(partial, max_transcript_bytes=len(partial) - 1)
+        try:
+            with self.assertRaises(self.acp.ACPError) as raised:
+                transport.receive(time.monotonic() + 1)
+            self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+        finally:
+            transport.close()
+            transport.join(1)
+
+    def test_co_read_frames_are_charged_before_return_without_double_counting(self) -> None:
+        first = {"jsonrpc": "2.0", "id": 1, "result": {}}
+        second = {"jsonrpc": "2.0", "id": 2, "result": {}}
+        first_raw = (json.dumps(first, separators=(",", ":")) + "\n").encode("utf-8")
+        second_raw = (json.dumps(second, separators=(",", ":")) + "\n").encode("utf-8")
+        payload = first_raw + second_raw
+
+        transport = self.memory_transport(payload, max_transcript_bytes=len(payload) - 1)
+        try:
+            with self.assertRaises(self.acp.ACPError) as raised:
+                transport.receive(time.monotonic() + 1)
+            self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+        finally:
+            transport.close()
+            transport.join(1)
+
+        transport = self.memory_transport(payload, max_transcript_bytes=len(payload))
+        try:
+            self.assertEqual(transport.receive(time.monotonic() + 1), first)
+            self.assertEqual(transport.receive(time.monotonic() + 1), second)
+            self.assertFalse(transport.overflowed)
+            self.assertEqual(transport.transcript, payload)
+        finally:
+            transport.close()
+            transport.join(1)
+
     def test_send_receive_and_stderr_share_one_exact_byte_budget(self) -> None:
         message = {"jsonrpc": "2.0", "id": 1, "method": "probe"}
         response = {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -762,6 +826,48 @@ class ACPClientTests(unittest.TestCase):
             self.client(process, transport).run("inspect target")
         self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
         self.assert_process_stopped(process)
+
+    def test_cleanup_drains_stderr_before_close_and_preserves_late_overflow(self) -> None:
+        events: list[str] = []
+
+        class LateStderrTransport(self.acp.ACPTransport):
+            stderr = b"late"
+
+            def __init__(self) -> None:
+                self.closed = False
+                self.overflowed = False
+
+            def close(self) -> None:
+                events.append("close")
+                self.closed = True
+
+            def join(self, timeout: float) -> None:
+                events.append("join")
+                if not self.closed:
+                    self.overflowed = True
+
+        class ExitedProcess:
+            pid = None
+            stdin = io.BytesIO()
+            stdout = None
+            stderr = None
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float) -> int:
+                return 0
+
+        transport = LateStderrTransport()
+        client = self.acp.ACPClient(
+            transport=transport,
+            process=ExitedProcess(),
+            deadline=time.monotonic() + 1,
+        )
+        with self.assertRaises(self.acp.ACPError) as raised:
+            client._cleanup(True)
+        self.assertEqual(raised.exception.code, "OUTPUT_OVERFLOW")
+        self.assertEqual(events[:2], ["join", "close"])
 
     def test_callback_only_cancellation_token_does_not_signal_process(self) -> None:
         token = self.acp.CancellationToken()

@@ -273,10 +273,12 @@ class RunnerTests(unittest.TestCase):
             if process.stderr is not None:
                 process.stderr.close()
 
-    def test_user_prompt_exact_cap_is_accepted_and_cap_plus_one_is_rejected_before_spawn(self) -> None:
-        from bridge.contracts import MAX_PROMPT_BYTES
+    def test_user_prompt_injected_cap_is_accepted_and_cap_plus_one_is_rejected_before_spawn(self) -> None:
+        from bridge import contracts
 
-        exact = "p" * MAX_PROMPT_BYTES
+        prompt_limit = 8
+        wrapped_limit = prompt_limit + contracts.MAX_PROMPT_WRAPPER_BYTES
+        exact = "p" * prompt_limit
         spawned: list[object] = []
         command = [sys.executable, os.fspath(FAKE_ACP), "agent", "--no-leader", "--always-approve", "stdio"]
         environment = {
@@ -292,7 +294,11 @@ class RunnerTests(unittest.TestCase):
             spawned.append(process)
             return process
 
-        with mock.patch.object(runner, "SANDBOX_EXEC", None), mock.patch.object(runner, "ACP_COMMAND", command), mock.patch.object(
+        with mock.patch.object(contracts, "MAX_PROMPT_BYTES", prompt_limit), mock.patch.object(
+            runner, "MAX_WRAPPED_PROMPT_BYTES", wrapped_limit
+        ), mock.patch.object(runner.acp, "MAX_WRAPPED_PROMPT_BYTES", wrapped_limit), mock.patch.object(
+            runner, "SANDBOX_EXEC", None
+        ), mock.patch.object(runner, "ACP_COMMAND", command), mock.patch.object(
             runner, "GROK_BIN", Path(sys.executable)
         ), mock.patch.object(runner, "_new_probe", return_value=Probe()), mock.patch.object(
             runner, "_spawn", side_effect=capture_spawn
@@ -303,7 +309,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(rejected, {"outcome": "error", "code": "INVALID_INPUT", "result": None, "artifacts": None})
         self.assertEqual(len(spawned), 1)
         generated = Path(accepted["artifacts"]["prompt"]).read_bytes()
-        self.assertGreater(len(generated), MAX_PROMPT_BYTES)
+        self.assertGreater(len(generated), prompt_limit)
+        self.assertLessEqual(len(generated), wrapped_limit)
 
     def test_cancellation_returns_typed_failure_and_reaps(self) -> None:
         token = runner.CancellationToken()
@@ -469,12 +476,15 @@ class RunnerTests(unittest.TestCase):
             runner.MCP_TOOL_TIMEOUT_SEC,
         )
 
-    def test_wrapped_prompt_bound_accounts_for_fixed_mode_instruction(self) -> None:
-        from bridge.contracts import MAX_PROMPT_BYTES, MAX_WRAPPED_PROMPT_BYTES, build_prompt
+    def test_wrapped_prompt_bound_accounts_for_fixed_mode_instruction_with_injected_limit(self) -> None:
+        from bridge import contracts
 
-        wrapped = build_prompt("review", "p" * MAX_PROMPT_BYTES).encode("utf-8")
-        self.assertGreater(len(wrapped), MAX_PROMPT_BYTES)
-        self.assertLessEqual(len(wrapped), MAX_WRAPPED_PROMPT_BYTES)
+        prompt_limit = 8
+        wrapped_limit = prompt_limit + contracts.MAX_PROMPT_WRAPPER_BYTES
+        with mock.patch.object(contracts, "MAX_PROMPT_BYTES", prompt_limit):
+            wrapped = contracts.build_prompt("review", "p" * prompt_limit).encode("utf-8")
+        self.assertGreater(len(wrapped), prompt_limit)
+        self.assertLessEqual(len(wrapped), wrapped_limit)
 
     def test_pre_run_prompt_failure_has_no_artifacts(self) -> None:
         with mock.patch.object(runner, "build_prompt", side_effect=runner.BridgeFailure("INVALID_INPUT", "bad prompt")):

@@ -236,7 +236,10 @@ class SubprocessTransport(ACPTransport):
     def send(self, message: dict[str, object]) -> None:
         if not isinstance(message, dict):
             raise ACPError("ACP_PROTOCOL_ERROR", "ACP outgoing frame must be an object")
-        raw = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            raw = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ACPError("ACP_PROTOCOL_ERROR", "ACP outgoing frame is not valid UTF-8") from exc
         if len(raw) - 1 > self.max_frame_bytes:
             raise ACPError("OUTPUT_OVERFLOW", "ACP outgoing frame exceeds its byte bound")
         with self._write_lock:
@@ -295,6 +298,7 @@ class SubprocessTransport(ACPTransport):
                 if self._stdout_buffer:
                     raise ACPError("ACP_PROTOCOL_ERROR", "ACP frame ended without LF")
                 raise ACPError("ACP_PROTOCOL_ERROR", "ACP peer disconnected")
+            self._record(chunk)
             newline = chunk.find(b"\n")
             if newline >= 0:
                 if len(self._stdout_buffer) + newline > self.max_frame_bytes:
@@ -308,7 +312,6 @@ class SubprocessTransport(ACPTransport):
 
     def receive(self, deadline: float) -> dict[str, object]:
         raw = self._readline(deadline)
-        self._record(raw)
         try:
             value = json.loads(raw[:-1].decode("utf-8"), parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, ValueError) as exc:
@@ -1077,13 +1080,13 @@ class ACPClient:
                 process.wait(timeout=left)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        join = getattr(self.transport, "join", None)
+        if callable(join):
+            join(_remaining(self.deadline))
         try:
             self.transport.close()
         except Exception:
             pass
-        join = getattr(self.transport, "join", None)
-        if callable(join):
-            join(_remaining(self.deadline))
         if self._stderr_path is not None:
             try:
                 self._stderr_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
